@@ -1,0 +1,377 @@
+package wa
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
+
+	"wa-desktop/internal/store"
+)
+
+// DownloadMediaToFile decrypts and writes a WhatsApp attachment directly to dst using whatsmeow.
+func (m *Manager) DownloadMediaToFile(ctx context.Context, msgType string, rec store.MediaRecord, dst *os.File) error {
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || !cli.IsConnected() {
+		return errors.New("not connected to WhatsApp")
+	}
+
+	dl, err := buildDownloadable(msgType, rec)
+	if err != nil {
+		return err
+	}
+	return cli.DownloadToFile(ctx, dl, dst)
+}
+
+func buildDownloadable(msgType string, rec store.MediaRecord) (whatsmeow.DownloadableMessage, error) {
+	fileLen := uint64(0)
+	if rec.Size > 0 {
+		fileLen = uint64(rec.Size)
+	}
+	switch msgType {
+	case "image":
+		return &waE2E.ImageMessage{
+			URL:           proto.String(rec.MediaURL),
+			DirectPath:    proto.String(rec.DirectPath),
+			MediaKey:      rec.MediaKey,
+			FileEncSHA256: rec.FileEncSHA256,
+			FileSHA256:    rec.FileSHA256,
+			FileLength:    proto.Uint64(fileLen),
+			Mimetype:      proto.String(rec.Mime),
+		}, nil
+	case "video":
+		return &waE2E.VideoMessage{
+			URL:           proto.String(rec.MediaURL),
+			DirectPath:    proto.String(rec.DirectPath),
+			MediaKey:      rec.MediaKey,
+			FileEncSHA256: rec.FileEncSHA256,
+			FileSHA256:    rec.FileSHA256,
+			FileLength:    proto.Uint64(fileLen),
+			Mimetype:      proto.String(rec.Mime),
+		}, nil
+	case "audio":
+		return &waE2E.AudioMessage{
+			URL:           proto.String(rec.MediaURL),
+			DirectPath:    proto.String(rec.DirectPath),
+			MediaKey:      rec.MediaKey,
+			FileEncSHA256: rec.FileEncSHA256,
+			FileSHA256:    rec.FileSHA256,
+			FileLength:    proto.Uint64(fileLen),
+			Mimetype:      proto.String(rec.Mime),
+			PTT:           proto.Bool(rec.IsPTT),
+		}, nil
+	case "document":
+		return &waE2E.DocumentMessage{
+			URL:           proto.String(rec.MediaURL),
+			DirectPath:    proto.String(rec.DirectPath),
+			MediaKey:      rec.MediaKey,
+			FileEncSHA256: rec.FileEncSHA256,
+			FileSHA256:    rec.FileSHA256,
+			FileLength:    proto.Uint64(fileLen),
+			Mimetype:      proto.String(rec.Mime),
+			FileName:      proto.String(rec.FileName),
+		}, nil
+	case "sticker":
+		return &waE2E.StickerMessage{
+			URL:           proto.String(rec.MediaURL),
+			DirectPath:    proto.String(rec.DirectPath),
+			MediaKey:      rec.MediaKey,
+			FileEncSHA256: rec.FileEncSHA256,
+			FileSHA256:    rec.FileSHA256,
+			FileLength:    proto.Uint64(fileLen),
+			Mimetype:      proto.String(rec.Mime),
+			IsAnimated:    proto.Bool(rec.IsAnimated),
+		}, nil
+	default:
+		return nil, fmt.Errorf("unsupported media type %q", msgType)
+	}
+}
+
+// GetProfilePictureURL fetches the preview profile picture URL for a contact or group JID.
+func (m *Manager) GetProfilePictureURL(ctx context.Context, jid string) (string, error) {
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || !cli.IsConnected() {
+		return "", errors.New("not connected to WhatsApp")
+	}
+
+	parsed, err := types.ParseJID(jid)
+	if err != nil {
+		return "", fmt.Errorf("invalid jid: %w", err)
+	}
+	info, err := cli.GetProfilePictureInfo(ctx, parsed, &whatsmeow.GetProfilePictureParams{
+		Preview: true,
+	})
+	if err != nil {
+		if errors.Is(err, whatsmeow.ErrProfilePictureNotSet) || errors.Is(err, whatsmeow.ErrProfilePictureUnauthorized) {
+			return "", nil
+		}
+		return "", err
+	}
+	if info == nil {
+		return "", nil
+	}
+	return info.URL, nil
+}
+
+// SendMediaFile uploads a local file (image, video, audio, or document) to WhatsApp,
+// caches it locally, and sends the message.
+func (m *Manager) SendMediaFile(
+	ctx context.Context,
+	chatID, filePath, origName, caption, replyToID string,
+) (store.Message, error) {
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || !cli.IsConnected() || cli.Store == nil || cli.Store.ID == nil {
+		return store.Message{}, errors.New("not connected to WhatsApp")
+	}
+
+	toJID, err := types.ParseJID(chatID)
+	if err != nil {
+		return store.Message{}, fmt.Errorf("invalid chat jid: %w", err)
+	}
+
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return store.Message{}, fmt.Errorf("read file: %w", err)
+	}
+	if len(data) == 0 {
+		return store.Message{}, errors.New("cannot send empty file")
+	}
+
+	if origName == "" {
+		origName = filepath.Base(filePath)
+	}
+	mimeType := detectMimeType(origName, data)
+	msgType, waMediaType := classifyMedia(mimeType)
+	caption = strings.TrimSpace(caption)
+
+	upResp, err := cli.Upload(ctx, data, waMediaType)
+	if err != nil {
+		return store.Message{}, fmt.Errorf("upload media: %w", err)
+	}
+
+	msgID := string(cli.GenerateMessageID())
+	now := time.Now().Unix()
+	selfJID := canonicalJID(*cli.Store.ID)
+	canonChat := canonicalJID(toJID)
+
+	body := caption
+	if msgType == "document" && body == "" {
+		body = origName
+	}
+
+	localMsg := store.Message{
+		ID:        msgID,
+		ChatID:    canonChat,
+		SenderJID: selfJID,
+		FromMe:    true,
+		Timestamp: now,
+		Type:      msgType,
+		Body:      body,
+		Status:    "pending",
+	}
+
+	var ctxInfo *waE2E.ContextInfo
+	if replyToID != "" && m.cache != nil {
+		if quoted, qErr := m.cache.GetMessage(ctx, canonChat, replyToID); qErr == nil && quoted != nil {
+			localMsg.ReplyToID = quoted.ID
+			localMsg.ReplyToSender = quoted.SenderJID
+			localMsg.ReplyToPreview = truncatePreview(quoted.Body)
+			if localMsg.ReplyToPreview == "" && quoted.Type != "text" {
+				localMsg.ReplyToPreview = "[" + quoted.Type + "]"
+			}
+			participant := quoted.SenderJID
+			if participant == "" && quoted.FromMe {
+				participant = selfJID
+			}
+			ctxInfo = &waE2E.ContextInfo{
+				StanzaID:    proto.String(quoted.ID),
+				Participant: proto.String(participant),
+				QuotedMessage: &waE2E.Message{
+					Conversation: proto.String(localMsg.ReplyToPreview),
+				},
+			}
+		}
+	}
+
+	waMsg, preview := buildOutgoingMediaMessage(msgType, mimeType, origName, caption, upResp, ctxInfo)
+
+	cachedPath := ""
+	fileSize := int64(len(data))
+	if m.cb.StoreLocalFile != nil {
+		if p, n, cErr := m.cb.StoreLocalFile(canonChat, msgID, filePath, mimeType); cErr == nil {
+			cachedPath = p
+			if n > 0 {
+				fileSize = n
+			}
+		}
+	}
+
+	mediaStatus := "pending"
+	if cachedPath != "" {
+		mediaStatus = "ready"
+	}
+	mediaRec := &store.MediaRecord{
+		MessageID:     msgID,
+		ChatID:        canonChat,
+		Path:          cachedPath,
+		Mime:          mimeType,
+		Size:          fileSize,
+		Status:        mediaStatus,
+		DirectPath:    upResp.DirectPath,
+		MediaURL:      upResp.URL,
+		MediaKey:      upResp.MediaKey,
+		FileEncSHA256: upResp.FileEncSHA256,
+		FileSHA256:    upResp.FileSHA256,
+		FileName:      origName,
+		LastAccessed:  now,
+	}
+	localMsg.Media = &store.MessageMedia{
+		Mime:     mimeType,
+		Size:     fileSize,
+		Status:   mediaStatus,
+		FileName: origName,
+	}
+
+	if m.cache != nil {
+		isGroup := toJID.Server == types.GroupServer
+		if err := m.cache.UpsertMessage(ctx, localMsg, mediaRec, isGroup, preview); err != nil {
+			log.Printf("wa: persist optimistic media message failed: %v", err)
+		}
+	}
+	if m.cb.OnMessage != nil {
+		m.cb.OnMessage(MessageEvent{ChatID: canonChat, MessageID: msgID})
+	}
+
+	resp, err := cli.SendMessage(ctx, toJID, waMsg, whatsmeow.SendRequestExtra{ID: types.MessageID(msgID)})
+	if err != nil {
+		log.Printf("wa: send media message failed (chat=%s): %v", canonChat, err)
+		localMsg.Status = "failed"
+		if m.cache != nil {
+			_ = m.cache.UpdateMessageStatus(ctx, canonChat, msgID, "failed", 0)
+		}
+		if m.cb.OnReceipt != nil {
+			m.cb.OnReceipt(ReceiptEvent{ChatID: canonChat, MessageIDs: []string{msgID}, Status: "failed"})
+		}
+		return localMsg, fmt.Errorf("send media message: %w", err)
+	}
+
+	serverTS := resp.Timestamp.Unix()
+	if serverTS > 0 {
+		localMsg.Timestamp = serverTS
+	}
+	localMsg.Status = "sent"
+	if m.cache != nil {
+		_ = m.cache.UpdateMessageStatus(ctx, canonChat, msgID, "sent", serverTS)
+	}
+	if m.cb.OnReceipt != nil {
+		m.cb.OnReceipt(ReceiptEvent{ChatID: canonChat, MessageIDs: []string{msgID}, Status: "sent"})
+	}
+	return localMsg, nil
+}
+
+func detectMimeType(fileName string, data []byte) string {
+	if ext := strings.ToLower(filepath.Ext(fileName)); ext != "" {
+		if byExt := mime.TypeByExtension(ext); byExt != "" {
+			return strings.TrimSpace(strings.Split(byExt, ";")[0])
+		}
+	}
+	detected := http.DetectContentType(data)
+	return strings.TrimSpace(strings.Split(detected, ";")[0])
+}
+
+func classifyMedia(mimeType string) (msgType string, waType whatsmeow.MediaType) {
+	lower := strings.ToLower(mimeType)
+	switch {
+	case lower == "image/jpeg" || lower == "image/png" || lower == "image/webp" || lower == "image/gif":
+		return "image", whatsmeow.MediaImage
+	case strings.HasPrefix(lower, "video/"):
+		return "video", whatsmeow.MediaVideo
+	case strings.HasPrefix(lower, "audio/"):
+		return "audio", whatsmeow.MediaAudio
+	default:
+		return "document", whatsmeow.MediaDocument
+	}
+}
+
+func buildOutgoingMediaMessage(
+	msgType, mimeType, fileName, caption string,
+	up whatsmeow.UploadResponse,
+	ctxInfo *waE2E.ContextInfo,
+) (*waE2E.Message, string) {
+	switch msgType {
+	case "image":
+		return &waE2E.Message{
+			ImageMessage: &waE2E.ImageMessage{
+				Caption:       proto.String(caption),
+				Mimetype:      proto.String(mimeType),
+				URL:           proto.String(up.URL),
+				DirectPath:    proto.String(up.DirectPath),
+				MediaKey:      up.MediaKey,
+				FileEncSHA256: up.FileEncSHA256,
+				FileSHA256:    up.FileSHA256,
+				FileLength:    proto.Uint64(up.FileLength),
+				ContextInfo:   ctxInfo,
+			},
+		}, mediaPreview("[Photo]", caption)
+	case "video":
+		return &waE2E.Message{
+			VideoMessage: &waE2E.VideoMessage{
+				Caption:       proto.String(caption),
+				Mimetype:      proto.String(mimeType),
+				URL:           proto.String(up.URL),
+				DirectPath:    proto.String(up.DirectPath),
+				MediaKey:      up.MediaKey,
+				FileEncSHA256: up.FileEncSHA256,
+				FileSHA256:    up.FileSHA256,
+				FileLength:    proto.Uint64(up.FileLength),
+				ContextInfo:   ctxInfo,
+			},
+		}, mediaPreview("[Video]", caption)
+	case "audio":
+		return &waE2E.Message{
+			AudioMessage: &waE2E.AudioMessage{
+				Mimetype:      proto.String(mimeType),
+				URL:           proto.String(up.URL),
+				DirectPath:    proto.String(up.DirectPath),
+				MediaKey:      up.MediaKey,
+				FileEncSHA256: up.FileEncSHA256,
+				FileSHA256:    up.FileSHA256,
+				FileLength:    proto.Uint64(up.FileLength),
+				ContextInfo:   ctxInfo,
+			},
+		}, "[Audio]"
+	default:
+		return &waE2E.Message{
+			DocumentMessage: &waE2E.DocumentMessage{
+				Title:         proto.String(fileName),
+				FileName:      proto.String(fileName),
+				Caption:       proto.String(caption),
+				Mimetype:      proto.String(mimeType),
+				URL:           proto.String(up.URL),
+				DirectPath:    proto.String(up.DirectPath),
+				MediaKey:      up.MediaKey,
+				FileEncSHA256: up.FileEncSHA256,
+				FileSHA256:    up.FileSHA256,
+				FileLength:    proto.Uint64(up.FileLength),
+				ContextInfo:   ctxInfo,
+			},
+		}, mediaPreview("[Document]", fileName)
+	}
+}

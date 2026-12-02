@@ -1,0 +1,334 @@
+import { EventsOff, EventsOn } from '../../../wailsjs/runtime/runtime'
+import {
+  DownloadMedia,
+  GetCacheStats,
+  GetChat,
+  GetChats,
+  GetConnectionStatus,
+  GetContact,
+  GetCurrentQR,
+  GetMediaCacheStats,
+  GetMessages,
+  Logout,
+  MarkChatRead,
+  OpenMediaFile,
+  PickAndSendFile,
+  Reconnect,
+  RequestNewQR,
+  SearchChats,
+  SendLocalFile,
+  SendMessage,
+  SendTyping,
+} from '../../../wailsjs/go/main/App'
+import type { media, store } from '../../../wailsjs/go/models'
+
+export type ConnectionState = 'connecting' | 'online' | 'offline' | 'logged_out'
+
+export interface ConnectionStatus {
+  state: ConnectionState
+  phone?: string
+  pushName?: string
+  error?: string
+}
+
+export interface QRPayload {
+  event: 'idle' | 'code' | 'timeout' | 'success' | 'error'
+  svg?: string
+  timeoutSec?: number
+  error?: string
+}
+
+export interface CacheStats {
+  chats: number
+  messages: number
+  contacts: number
+}
+
+export interface SyncEventPayload {
+  syncType: string
+  progress: number
+  chatsAdded: number
+  messagesAdded: number
+}
+
+export interface ReceiptEventPayload {
+  chatId: string
+  messageIds: string[]
+  status: string
+}
+
+export interface TypingEventPayload {
+  chatId: string
+  senderJid: string
+  senderName?: string
+  typing: boolean
+  media?: string
+}
+
+export interface MediaEventPayload {
+  chatId: string
+  messageId: string
+  status: string
+  error?: string
+}
+
+export interface DroppedFilePayload {
+  path: string
+  name: string
+  size: number
+}
+
+const EVENT_READY = 'wa:ready'
+const EVENT_STATUS = 'wa:status'
+const EVENT_QR = 'wa:qr'
+const EVENT_MESSAGE = 'wa:message'
+const EVENT_RECEIPT = 'wa:receipt'
+const EVENT_TYPING = 'wa:typing'
+const EVENT_SYNC = 'wa:sync'
+const EVENT_CONTACT = 'wa:contact'
+const EVENT_MEDIA = 'wa:media'
+const EVENT_FILEDROP = 'wa:filedrop'
+
+function normalizeState(state: string): ConnectionState {
+  if (
+    state === 'connecting' ||
+    state === 'online' ||
+    state === 'offline' ||
+    state === 'logged_out'
+  ) {
+    return state
+  }
+  return 'offline'
+}
+
+function normalizeQREvent(event: string): QRPayload['event'] {
+  if (
+    event === 'idle' ||
+    event === 'code' ||
+    event === 'timeout' ||
+    event === 'success' ||
+    event === 'error'
+  ) {
+    return event
+  }
+  return 'error'
+}
+
+export async function getConnectionStatus(): Promise<ConnectionStatus> {
+  const raw = await GetConnectionStatus()
+  return {
+    state: normalizeState(raw.state),
+    phone: raw.phone,
+    pushName: raw.pushName,
+    error: raw.error,
+  }
+}
+
+export async function getCurrentQR(): Promise<QRPayload> {
+  const raw = await GetCurrentQR()
+  return {
+    event: normalizeQREvent(raw.event),
+    svg: raw.svg,
+    timeoutSec: raw.timeoutSec,
+    error: raw.error,
+  }
+}
+
+export function requestNewQR(): Promise<void> {
+  return RequestNewQR()
+}
+
+export function reconnect(): Promise<void> {
+  return Reconnect()
+}
+
+export function logout(): Promise<void> {
+  return Logout()
+}
+
+export function getCacheStats(): Promise<CacheStats> {
+  return GetCacheStats()
+}
+
+export function getChats(beforeTs = 0, beforeId = '', limit = 50): Promise<store.Chat[]> {
+  return GetChats(beforeTs, beforeId, limit)
+}
+
+export function getChat(chatId: string): Promise<store.Chat | null> {
+  return GetChat(chatId)
+}
+
+export function searchChats(query: string, limit = 30): Promise<store.Chat[]> {
+  return SearchChats(query, limit)
+}
+
+export function getMessages(
+  chatId: string,
+  beforeTs = 0,
+  beforeId = '',
+  limit = 50,
+): Promise<store.Message[]> {
+  return GetMessages(chatId, beforeTs, beforeId, limit)
+}
+
+export function getContact(jid: string): Promise<store.Contact> {
+  return GetContact(jid)
+}
+
+export function sendMessage(
+  chatId: string,
+  text: string,
+  replyToId = '',
+): Promise<store.Message> {
+  return SendMessage(chatId, text, replyToId)
+}
+
+export function sendTyping(chatId: string, typing: boolean): Promise<void> {
+  return SendTyping(chatId, typing)
+}
+
+export function markChatRead(chatId: string): Promise<void> {
+  return MarkChatRead(chatId)
+}
+
+export function downloadMedia(chatId: string, messageId: string): Promise<void> {
+  return DownloadMedia(chatId, messageId)
+}
+
+export function openMediaFile(chatId: string, messageId: string): Promise<void> {
+  return OpenMediaFile(chatId, messageId)
+}
+
+export function pickAndSendFile(
+  chatId: string,
+  caption = '',
+  replyToId = '',
+): Promise<store.Message | null> {
+  return PickAndSendFile(chatId, caption, replyToId)
+}
+
+export function sendLocalFile(
+  chatId: string,
+  filePath: string,
+  caption = '',
+  replyToId = '',
+): Promise<store.Message> {
+  return SendLocalFile(chatId, filePath, caption, replyToId)
+}
+
+export function onFileDropEvent(handler: (evt: DroppedFilePayload) => void): () => void {
+  EventsOn(EVENT_FILEDROP, handler)
+  return () => EventsOff(EVENT_FILEDROP)
+}
+
+export function getMediaCacheStats(): Promise<media.CacheStats> {
+  return GetMediaCacheStats()
+}
+
+export async function uploadMediaFile(
+  chatId: string,
+  file: File,
+  caption = '',
+  replyToId = '',
+): Promise<store.Message> {
+  // Materialize into an in-memory Blob so WebView2's WebResourceRequested handler
+  // always receives the full body for disk-backed drag-and-drop File objects.
+  const bytes = await file.arrayBuffer()
+  if (bytes.byteLength === 0) {
+    throw new Error('Cannot send empty file')
+  }
+  const blob = new Blob([bytes], { type: file.type || 'application/octet-stream' })
+
+  const form = new FormData()
+  form.append('chatId', chatId)
+  form.append('caption', caption)
+  form.append('replyToId', replyToId)
+  form.append('file', blob, file.name || 'attachment')
+
+  const res = await fetch('/media/upload', {
+    method: 'POST',
+    body: form,
+  })
+  if (!res.ok) {
+    const msg = (await res.text()).trim()
+    throw new Error(msg || `Upload failed (${res.status})`)
+  }
+  return (await res.json()) as store.Message
+}
+
+export function mediaFileUrl(chatId: string, messageId: string, auto = false): string {
+  const q = new URLSearchParams({ chat: chatId, id: messageId })
+  if (auto) q.set('auto', '1')
+  return `/media/file?${q.toString()}`
+}
+
+export function mediaThumbUrl(chatId: string, messageId: string): string {
+  const q = new URLSearchParams({ chat: chatId, id: messageId })
+  return `/media/thumb?${q.toString()}`
+}
+
+export function avatarUrl(jid: string): string {
+  const q = new URLSearchParams({ jid })
+  return `/media/avatar?${q.toString()}`
+}
+
+export function onMediaEvent(handler: (evt: MediaEventPayload) => void): () => void {
+  EventsOn(EVENT_MEDIA, handler)
+  return () => EventsOff(EVENT_MEDIA)
+}
+
+export function onBackendReady(handler: () => void): () => void {
+  EventsOn(EVENT_READY, handler)
+  return () => EventsOff(EVENT_READY)
+}
+
+export function onMessageEvent(handler: (evt: { chatId: string; messageId: string }) => void): () => void {
+  EventsOn(EVENT_MESSAGE, handler)
+  return () => EventsOff(EVENT_MESSAGE)
+}
+
+export function onReceiptEvent(handler: (evt: ReceiptEventPayload) => void): () => void {
+  EventsOn(EVENT_RECEIPT, handler)
+  return () => EventsOff(EVENT_RECEIPT)
+}
+
+export function onTypingEvent(handler: (evt: TypingEventPayload) => void): () => void {
+  EventsOn(EVENT_TYPING, handler)
+  return () => EventsOff(EVENT_TYPING)
+}
+
+export function onSyncEvent(handler: (evt: SyncEventPayload) => void): () => void {
+  EventsOn(EVENT_SYNC, handler)
+  return () => EventsOff(EVENT_SYNC)
+}
+
+export function onContactEvent(handler: (evt: { jid: string }) => void): () => void {
+  EventsOn(EVENT_CONTACT, handler)
+  return () => EventsOff(EVENT_CONTACT)
+}
+
+export function onConnectionStatus(
+  handler: (status: ConnectionStatus) => void,
+): () => void {
+  EventsOn(EVENT_STATUS, (raw: { state?: string; phone?: string; pushName?: string; error?: string }) => {
+    handler({
+      state: normalizeState(raw?.state ?? 'offline'),
+      phone: raw?.phone,
+      pushName: raw?.pushName,
+      error: raw?.error,
+    })
+  })
+  return () => EventsOff(EVENT_STATUS)
+}
+
+export function onQREvent(handler: (qr: QRPayload) => void): () => void {
+  EventsOn(EVENT_QR, (raw: { event?: string; svg?: string; timeoutSec?: number; error?: string }) => {
+    handler({
+      event: normalizeQREvent(raw?.event ?? 'idle'),
+      svg: raw?.svg,
+      timeoutSec: raw?.timeoutSec,
+      error: raw?.error,
+    })
+  })
+  return () => EventsOff(EVENT_QR)
+}

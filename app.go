@@ -1,0 +1,329 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+
+	"wa-desktop/internal/media"
+	"wa-desktop/internal/store"
+	"wa-desktop/internal/wa"
+)
+
+const (
+	eventWAReady    = "wa:ready"
+	eventWAStatus   = "wa:status"
+	eventWAQR       = "wa:qr"
+	eventWAMessage  = "wa:message"
+	eventWAReceipt  = "wa:receipt"
+	eventWAPresence = "wa:presence"
+	eventWATyping   = "wa:typing"
+	eventWAContact  = "wa:contact"
+	eventWASync     = "wa:sync"
+	eventWAMedia    = "wa:media"
+)
+
+// App holds the application lifecycle context and Wails-bound methods.
+type App struct {
+	ctx context.Context
+
+	mu       sync.Mutex
+	cache    *store.Store
+	mediaMgr *media.Manager
+	waMgr    *wa.Manager
+	initErr  string
+}
+
+// NewApp creates a new App instance.
+func NewApp() *App {
+	return &App{}
+}
+
+func (a *App) startup(ctx context.Context) {
+	a.ctx = ctx
+	go a.initBackend()
+}
+
+func (a *App) initBackend() {
+	cfgDir, err := os.UserConfigDir()
+	if err != nil {
+		a.failInit(fmt.Errorf("resolve user config dir: %w", err))
+		return
+	}
+
+	dataDir := filepath.Join(cfgDir, "wa-desktop")
+	cacheDB := filepath.Join(dataDir, "cache.db")
+	cache, err := store.Open(a.ctx, cacheDB)
+	if err != nil {
+		a.failInit(fmt.Errorf("open message cache: %w", err))
+		return
+	}
+
+	mediaDir := filepath.Join(dataDir, "media-cache")
+	mediaMgr, err := media.NewManager(mediaDir, cache, media.DefaultMaxBytes, func(e media.MediaEvent) {
+		a.emit(eventWAMedia, e)
+	})
+	if err != nil {
+		_ = cache.Close()
+		a.failInit(fmt.Errorf("init media cache: %w", err))
+		return
+	}
+
+	sessionDB := filepath.Join(dataDir, "session.db")
+	mgr, err := wa.NewManager(a.ctx, sessionDB, cache, wa.Callbacks{
+		OnStatus: func(s wa.Status) {
+			a.emit(eventWAStatus, s)
+		},
+		OnQR: func(q wa.QREvent) {
+			a.emit(eventWAQR, q)
+		},
+		OnMessage: func(e wa.MessageEvent) {
+			a.emit(eventWAMessage, e)
+		},
+		OnReceipt: func(e wa.ReceiptEvent) {
+			a.emit(eventWAReceipt, e)
+		},
+		OnPresence: func(e wa.PresenceEvent) {
+			a.emit(eventWAPresence, e)
+		},
+		OnTyping: func(e wa.TypingEvent) {
+			a.emit(eventWATyping, e)
+		},
+		OnContact: func(e wa.ContactEvent) {
+			a.emit(eventWAContact, e)
+		},
+		OnSync: func(e wa.SyncEvent) {
+			a.emit(eventWASync, e)
+		},
+		SaveThumbnail: mediaMgr.SaveThumbnail,
+		StoreLocalFile: mediaMgr.StoreLocalFile,
+		OnClearMedia: func() {
+			if err := mediaMgr.Clear(); err != nil {
+				log.Printf("app: clear media cache failed: %v", err)
+			}
+		},
+	})
+	if err != nil {
+		_ = cache.Close()
+		a.failInit(fmt.Errorf("init whatsapp manager: %w", err))
+		return
+	}
+
+	mediaMgr.SetBackend(mgr)
+
+	a.mu.Lock()
+	a.cache = cache
+	a.mediaMgr = mediaMgr
+	a.waMgr = mgr
+	a.mu.Unlock()
+
+	a.emit(eventWAReady, true)
+
+	if err := mgr.Start(a.ctx); err != nil {
+		log.Printf("app: whatsapp start error: %v", err)
+	}
+}
+
+func (a *App) emit(eventName string, payload any) {
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, eventName, payload)
+	}
+}
+
+func (a *App) failInit(err error) {
+	log.Printf("app: %v", err)
+	a.mu.Lock()
+	a.initErr = err.Error()
+	a.mu.Unlock()
+	a.emit(eventWAStatus, wa.Status{
+		State: wa.StateOffline,
+		Error: err.Error(),
+	})
+}
+
+func (a *App) shutdown(ctx context.Context) {
+	a.mu.Lock()
+	mgr := a.waMgr
+	cache := a.cache
+	a.waMgr = nil
+	a.mediaMgr = nil
+	a.cache = nil
+	a.mu.Unlock()
+
+	if mgr != nil {
+		mgr.Close()
+	}
+	if cache != nil {
+		if err := cache.Close(); err != nil {
+			log.Printf("app: close cache db: %v", err)
+		}
+	}
+}
+
+// IsWindowMaximised reports whether the main window is currently maximised.
+func (a *App) IsWindowMaximised() bool {
+	if a.ctx == nil {
+		return false
+	}
+	return runtime.WindowIsMaximised(a.ctx)
+}
+
+// GetConnectionStatus returns the current WhatsApp connection status snapshot.
+func (a *App) GetConnectionStatus() wa.Status {
+	a.mu.Lock()
+	mgr := a.waMgr
+	initErr := a.initErr
+	a.mu.Unlock()
+
+	if mgr == nil {
+		if initErr != "" {
+			return wa.Status{State: wa.StateOffline, Error: initErr}
+		}
+		return wa.Status{State: wa.StateConnecting}
+	}
+	return mgr.Status()
+}
+
+// GetCurrentQR returns the latest QR pairing payload snapshot.
+func (a *App) GetCurrentQR() wa.QREvent {
+	a.mu.Lock()
+	mgr := a.waMgr
+	a.mu.Unlock()
+
+	if mgr == nil {
+		return wa.QREvent{Event: "idle"}
+	}
+	return mgr.CurrentQR()
+}
+
+// RequestNewQR starts a fresh QR pairing session.
+func (a *App) RequestNewQR() error {
+	mgr, err := a.manager()
+	if err != nil {
+		return err
+	}
+	return mgr.RequestNewQR(a.ctx)
+}
+
+// Reconnect attempts to reconnect an existing stored WhatsApp session.
+func (a *App) Reconnect() error {
+	mgr, err := a.manager()
+	if err != nil {
+		return err
+	}
+	return mgr.Reconnect()
+}
+
+// Logout unlinks the device from WhatsApp and clears local session and cache data.
+func (a *App) Logout() error {
+	mgr, err := a.manager()
+	if err != nil {
+		return err
+	}
+	return mgr.Logout(a.ctx)
+}
+
+// GetChats returns a cursor-paginated page of chats from the local SQLite cache.
+func (a *App) GetChats(beforeTS int64, beforeID string, limit int) ([]store.Chat, error) {
+	st, err := a.store()
+	if err != nil {
+		return nil, err
+	}
+	return st.ListChats(a.ctx, beforeTS, beforeID, limit)
+}
+
+// GetChat returns a single chat by ID from the local SQLite cache.
+func (a *App) GetChat(chatID string) (*store.Chat, error) {
+	st, err := a.store()
+	if err != nil {
+		return nil, err
+	}
+	return st.GetChat(a.ctx, chatID)
+}
+
+// SearchChats searches cached chats by display name, contact name, or JID.
+func (a *App) SearchChats(query string, limit int) ([]store.Chat, error) {
+	st, err := a.store()
+	if err != nil {
+		return nil, err
+	}
+	return st.SearchChats(a.ctx, query, limit)
+}
+
+// GetMessages returns a cursor-paginated page of messages for a chat from the local SQLite cache.
+func (a *App) GetMessages(chatID string, beforeTS int64, beforeID string, limit int) ([]store.Message, error) {
+	st, err := a.store()
+	if err != nil {
+		return nil, err
+	}
+	return st.ListMessages(a.ctx, chatID, beforeTS, beforeID, limit)
+}
+
+// GetContact returns a cached contact record by JID.
+func (a *App) GetContact(jid string) (*store.Contact, error) {
+	st, err := a.store()
+	if err != nil {
+		return nil, err
+	}
+	return st.GetContact(a.ctx, jid)
+}
+
+// GetCacheStats returns local cache counts for chats, messages, and contacts.
+func (a *App) GetCacheStats() (store.Stats, error) {
+	st, err := a.store()
+	if err != nil {
+		return store.Stats{}, err
+	}
+	return st.GetStats(a.ctx)
+}
+
+// SendMessage sends a text message (optionally replying to replyToID) and returns the stored message.
+func (a *App) SendMessage(chatID, text, replyToID string) (store.Message, error) {
+	mgr, err := a.manager()
+	if err != nil {
+		return store.Message{}, err
+	}
+	return mgr.SendText(a.ctx, chatID, text, replyToID)
+}
+
+// SendTyping notifies WhatsApp that the user is composing or paused in chatID.
+func (a *App) SendTyping(chatID string, typing bool) error {
+	mgr, err := a.manager()
+	if err != nil {
+		return err
+	}
+	return mgr.SendTyping(a.ctx, chatID, typing)
+}
+
+// MarkChatRead sends read receipts for unread incoming messages and clears the local unread counter.
+func (a *App) MarkChatRead(chatID string) error {
+	mgr, err := a.manager()
+	if err != nil {
+		return err
+	}
+	return mgr.MarkChatRead(a.ctx, chatID)
+}
+
+func (a *App) manager() (*wa.Manager, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.waMgr == nil {
+		return nil, errors.New("whatsapp client is still initializing")
+	}
+	return a.waMgr, nil
+}
+
+func (a *App) store() (*store.Store, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cache == nil {
+		return nil, errors.New("local cache is still initializing")
+	}
+	return a.cache, nil
+}
