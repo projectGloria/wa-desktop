@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-labelledby="title">
+<title id="title">wa-desktop for Windows</title>
+<defs><radialGradient id="glow" cx="0" cy=".5" r=".7"><stop stop-color="#00a884" stop-opacity=".28"/><stop offset="1" stop-color="#00a884" stop-opacity="0"/></radialGradient><clipPath id="frame"><rect width="1200" height="320" rx="18"/></clipPath></defs>
+<rect x=".5" y=".5" width="1199" height="319" rx="18" fill="#111216" stroke="#262830"/>
+<rect x="1" y="1" width="1198" height="318" rx="18" fill="url(#glow)"/>
+<rect x="4" y="40" width="8" height="240" rx="4" fill="#00a884"/>
+<path d="M900 320l185-320m-100 320L1170 0m-100 320L1255 0" clip-path="url(#frame)" fill="none" stroke="#00a884" stroke-opacity=".22" stroke-width="1.5"/>
+<g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif">
+<text x="60" y="112" fill="#00a884" font-size="52" font-weight="800">wa-desktop</text>
+<text x="62" y="160" fill="#D4D4D8" font-size="22">Your WhatsApp conversations on Windows</text>
+<g transform="translate(60 223)"><rect width="168" height="42" rx="10" fill="#181A20" stroke="#2C2F3A"/><circle cx="20" cy="21" r="5" fill="#00a884"/><text x="35" y="27" font-size="16" fill="#E4E4E7">Message search</text></g>
+<g transform="translate(240 223)"><rect width="160" height="42" rx="10" fill="#181A20" stroke="#2C2F3A"/><circle cx="20" cy="21" r="5" fill="#00a884"/><text x="35" y="27" font-size="16" fill="#E4E4E7">Quoted replies</text></g>
+<g transform="translate(412 223)"><rect width="157" height="42" rx="10" fill="#181A20" stroke="#2C2F3A"/><circle cx="20" cy="21" r="5" fill="#00a884"/><text x="35" y="27" font-size="16" fill="#E4E4E7">Media sharing</text></g>
+<g transform="translate(581 223)"><rect width="160" height="42" rx="10" fill="#181A20" stroke="#2C2F3A"/><circle cx="20" cy="21" r="5" fill="#00a884"/><text x="35" y="27" font-size="16" fill="#E4E4E7">Quiet catch-up</text></g>
+</g></svg>
