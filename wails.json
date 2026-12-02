@@ -9,5 +9,12 @@
   "author": {
     "name": "projectGloria",
     "email": "projectGloria@protonmail.com"
+  },
+  "info": {
+    "companyName": "Project Gloria",
+    "productName": "wa-desktop",
+    "productVersion": "0.1.0",
+    "copyright": "Copyright (c) Project Gloria",
+    "comments": "Fast, lightweight personal WhatsApp desktop client"
   }
 }

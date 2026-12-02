@@ -1,0 +1,128 @@
+# projectGloria app release. Copy to .github/workflows/release.yml and edit only the `build` job.
+#
+# Runs only when started on purpose: /gloria-github-release, or `gh workflow run release.yml`.
+# Pushing to main never releases.
+#
+#   check   (shared)  version files agree, version not released yet, gloria.toml id/name = repo name, no Tauri
+#                     NSIS/MSI bundle, gloria.toml valid; picks the gloria-setup version released with @v0
+#   build   (this repo) builds the app and uploads its files as the artifact `app`
+#   release (shared)  checks main_exe FileDescription/ProductName = name, packs with that gloria-setup + dry run
+#                     (or, without gloria.toml, publishes the files as-is),
+#                     then publishes GitHub Release v<version> with SHA256SUMS.txt
+#
+# The shared jobs live in projectGloria/GloriaSetup and are used from @v0, a tag GloriaSetup's release moves
+# only after its own CI passed, so every release picks up the newest released checks and gloria-setup without
+# editing this file, and an unreleased change on GloriaSetup's main never breaks an app.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and verify everything, but do not publish
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    uses: projectGloria/GloriaSetup/.github/workflows/app-check.yml@v0
+
+  build:
+    needs: check
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Wails CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
+          "$(go env GOPATH)\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Check and build frontend
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location frontend
+          try {
+            npm ci
+            npm run check
+            npm run build
+          } finally {
+            Pop-Location
+          }
+
+      - name: Vet and test Go packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Stamp version and build Windows binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:VERSION
+          $numericVer = ($ver -split '-')[0]
+          $wails = Get-Content wails.json -Raw | ConvertFrom-Json
+          $wails.info.productVersion = $ver
+          $wails | ConvertTo-Json -Depth 10 | Set-Content wails.json -Encoding utf8
+          wails build -clean
+          New-Item -ItemType Directory -Force -Path stage | Out-Null
+          Copy-Item build/bin/wa-desktop.exe stage/wa-desktop.exe
+
+          # Wails v2 embeds winres v0.3.1 resources that .NET FileVersionInfo reads as empty;
+          # stamp PE StringFileInfo with rcedit so FileDescription/ProductName match gloria.toml.
+          $rcDir = Join-Path $env:RUNNER_TEMP 'rcedit'
+          npm install --no-save --no-audit --no-fund --prefix $rcDir rcedit@4.0.1 | Out-Null
+          & (Join-Path $rcDir 'node_modules/rcedit/bin/rcedit-x64.exe') stage/wa-desktop.exe `
+            --set-version-string "ProductName" "wa-desktop" `
+            --set-version-string "FileDescription" "wa-desktop" `
+            --set-version-string "CompanyName" "Project Gloria" `
+            --set-version-string "OriginalFilename" "wa-desktop.exe" `
+            --set-file-version "$numericVer.0" `
+            --set-product-version "$numericVer.0"
+          $vi = (Get-Item stage/wa-desktop.exe).VersionInfo
+          "Stamped PE: ProductName='$($vi.ProductName)' FileDescription='$($vi.FileDescription)' ProductVersion='$($vi.ProductVersion)'"
+          if ($vi.ProductName -cne 'wa-desktop' -or $vi.FileDescription -cne 'wa-desktop') {
+            throw "Failed to stamp PE VersionInfo on stage/wa-desktop.exe"
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: app
+          path: stage/
+          if-no-files-found: error
+
+  release:
+    needs: [check, build]
+    uses: projectGloria/GloriaSetup/.github/workflows/app-release.yml@v0
+    permissions:
+      contents: write
+    with:
+      version: ${{ needs.check.outputs.version }}
+      installer: ${{ needs.check.outputs.installer == 'true' }}
+      gloria_setup: ${{ needs.check.outputs.gloria_setup }}
+      dry_run: ${{ inputs.dry_run }}
