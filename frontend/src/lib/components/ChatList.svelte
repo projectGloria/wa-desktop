@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
+  import type { store } from '../../../wailsjs/go/models'
   import { chatsStore } from '../stores/chats.svelte'
   import { connection } from '../stores/connection.svelte'
   import { displayChatName, formatChatTimestamp } from '../utils/format'
@@ -7,9 +8,10 @@
 
   interface Props {
     onOpenQuickSwitch: () => void
+    onOpenSearch: () => void
   }
 
-  let { onOpenQuickSwitch }: Props = $props()
+  let { onOpenQuickSwitch, onOpenSearch }: Props = $props()
 
   const ROW_HEIGHT = 68
   const OVERSCAN = 6
@@ -18,16 +20,47 @@
   let scrollTop = $state(0)
   let viewportHeight = $state(600)
   let confirmLogout = $state(false)
+  let showArchived = $state(false)
+  let contextMenu = $state<{ chat: store.Chat; x: number; y: number } | null>(null)
 
-  let totalHeight = $derived(chatsStore.chats.length * ROW_HEIGHT)
+  let archivedCount = $derived(chatsStore.chats.filter((c) => c.archived).length)
+  let filteredChats = $derived(
+    chatsStore.chats.filter((c) => (showArchived ? c.archived : !c.archived)),
+  )
+
+  let totalHeight = $derived(filteredChats.length * ROW_HEIGHT)
   let startIndex = $derived(Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN))
   let endIndex = $derived(
     Math.min(
-      chatsStore.chats.length,
+      filteredChats.length,
       Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN,
     ),
   )
-  let visibleChats = $derived(chatsStore.chats.slice(startIndex, endIndex))
+  let visibleChats = $derived(filteredChats.slice(startIndex, endIndex))
+
+  function isMuted(chat: store.Chat): boolean {
+    return chat.muteUntil === -1 || chat.muteUntil > Math.floor(Date.now() / 1000)
+  }
+
+  function runContextAction(action: (chat: store.Chat) => Promise<void>): void {
+    const target = contextMenu?.chat
+    contextMenu = null
+    if (target) {
+      void action(target)
+    }
+  }
+
+  function openContextMenu(e: MouseEvent, chat: store.Chat): void {
+    e.preventDefault()
+    e.stopPropagation()
+    const maxX = Math.max(8, window.innerWidth - 200)
+    const maxY = Math.max(8, window.innerHeight - 210)
+    contextMenu = {
+      chat,
+      x: Math.min(e.clientX, maxX),
+      y: Math.min(e.clientY, maxY),
+    }
+  }
 
   let scrollRafPending = false
 
@@ -61,7 +94,7 @@
     const id = chatsStore.activeChatId
     const el = scroller
     if (!id || !el) return
-    const list = untrack(() => chatsStore.chats)
+    const list = untrack(() => filteredChats)
     const idx = list.findIndex((c) => c.id === id)
     if (idx === -1) return
     const rowTop = idx * ROW_HEIGHT
@@ -80,6 +113,15 @@
   }
 </script>
 
+<svelte:window
+  onclick={() => {
+    if (contextMenu) contextMenu = null
+  }}
+  onkeydown={(e) => {
+    if (e.key === 'Escape' && contextMenu) contextMenu = null
+  }}
+/>
+
 <aside class="sidebar">
   <div class="sidebar-top">
     <button
@@ -91,7 +133,33 @@
       <span class="search-label">Jump to chat…</span>
       <kbd>Ctrl+K</kbd>
     </button>
+    <button
+      type="button"
+      class="icon-trigger"
+      onclick={onOpenSearch}
+      title="Search messages (Ctrl+Shift+F)"
+      aria-label="Search messages"
+    >
+      🔍
+    </button>
   </div>
+
+  {#if archivedCount > 0 || showArchived}
+    <button
+      type="button"
+      class="archive-bar"
+      onclick={() => {
+        showArchived = !showArchived
+        if (scroller) scroller.scrollTop = 0
+        scrollTop = 0
+      }}
+    >
+      <span>{showArchived ? '← Back to chats' : 'Archived chats'}</span>
+      {#if !showArchived}
+        <span class="archive-count">{archivedCount}</span>
+      {/if}
+    </button>
+  {/if}
 
   {#if connection.status.state === 'offline'}
     <div class="offline-bar">
@@ -114,9 +182,11 @@
     role="listbox"
     aria-label="Chats"
   >
-    {#if chatsStore.chats.length === 0}
+    {#if filteredChats.length === 0}
       <div class="empty-list">
-        {#if chatsStore.loadingChats || connection.status.state === 'connecting'}
+        {#if showArchived}
+          <p>No archived chats.</p>
+        {:else if chatsStore.loadingChats || connection.status.state === 'connecting'}
           <p>Loading chats…</p>
         {:else}
           <p>No chats cached yet.</p>
@@ -138,6 +208,7 @@
             style:transform="translateY({index * ROW_HEIGHT}px)"
             style:height="{ROW_HEIGHT}px"
             onclick={() => chatsStore.selectChat(chat.id)}
+            oncontextmenu={(e) => openContextMenu(e, chat)}
           >
             <Avatar jid={chat.id} {label} size={42} />
 
@@ -154,8 +225,11 @@
                   {chat.lastMessagePreview || 'No messages yet'}
                 </span>
                 <span class="chat-badges">
+                  {#if isMuted(chat)}
+                    <span class="mute-icon" title="Muted">🔇</span>
+                  {/if}
                   {#if chat.pinned > 0}
-                    <span class="pin-dot" title="Pinned">•</span>
+                    <span class="pin-dot" title="Pinned">📌</span>
                   {/if}
                   {#if chat.unreadCount > 0}
                     <span class="unread-badge">
@@ -198,6 +272,85 @@
   </div>
 </aside>
 
+{#if contextMenu}
+  {@const c = contextMenu.chat}
+  <div
+    class="chat-ctx-menu"
+    style:left="{contextMenu.x}px"
+    style:top="{contextMenu.y}px"
+    role="menu"
+    tabindex="-1"
+    onclick={(e) => e.stopPropagation()}
+    onkeydown={(e) => {
+      if (e.key === 'Escape') contextMenu = null
+    }}
+  >
+    <button
+      type="button"
+      role="menuitem"
+      onclick={(e) => {
+        e.stopPropagation()
+        runContextAction((chat) => chatsStore.togglePin(chat))
+      }}
+    >
+      {c.pinned > 0 ? 'Unpin chat' : 'Pin chat'}
+    </button>
+    {#if isMuted(c)}
+      <button
+        type="button"
+        role="menuitem"
+        onclick={(e) => {
+          e.stopPropagation()
+          runContextAction((chat) => chatsStore.setMute(chat, false, 0))
+        }}
+      >
+        Unmute notifications
+      </button>
+    {:else}
+      <button
+        type="button"
+        role="menuitem"
+        onclick={(e) => {
+          e.stopPropagation()
+          runContextAction((chat) => chatsStore.setMute(chat, true, 8 * 3600))
+        }}
+      >
+        Mute for 8 hours
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        onclick={(e) => {
+          e.stopPropagation()
+          runContextAction((chat) => chatsStore.setMute(chat, true, 7 * 24 * 3600))
+        }}
+      >
+        Mute for 1 week
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        onclick={(e) => {
+          e.stopPropagation()
+          runContextAction((chat) => chatsStore.setMute(chat, true, 0))
+        }}
+      >
+        Mute always
+      </button>
+    {/if}
+    <button
+      type="button"
+      role="menuitem"
+      onclick={(e) => {
+        e.stopPropagation()
+        runContextAction((chat) => chatsStore.toggleArchive(chat))
+      }}
+    >
+      {c.archived ? 'Unarchive chat' : 'Archive chat'}
+    </button>
+  </div>
+{/if}
+
 <style>
   .sidebar {
     width: 310px;
@@ -214,10 +367,14 @@
   .sidebar-top {
     padding: 10px 12px;
     border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
 
   .search-trigger {
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -227,6 +384,76 @@
     color: var(--text-secondary);
     font-size: 13px;
     transition: background-color 100ms ease;
+  }
+
+  .icon-trigger {
+    width: 34px;
+    height: 34px;
+    border-radius: var(--radius-md);
+    background-color: var(--bg-elevated);
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    flex-shrink: 0;
+    transition: background-color 100ms ease, color 100ms ease;
+  }
+
+  .icon-trigger:hover {
+    background-color: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .archive-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .archive-bar:hover {
+    background-color: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .archive-count {
+    font-size: 11px;
+    color: var(--accent);
+  }
+
+  .mute-icon {
+    font-size: 11px;
+    opacity: 0.7;
+  }
+
+  .chat-ctx-menu {
+    position: fixed;
+    min-width: 176px;
+    padding: 4px;
+    border-radius: 8px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    display: flex;
+    flex-direction: column;
+    z-index: 70;
+  }
+
+  .chat-ctx-menu button {
+    text-align: left;
+    padding: 7px 10px;
+    border-radius: 5px;
+    font-size: 12.5px;
+    color: var(--text-primary);
+  }
+
+  .chat-ctx-menu button:hover {
+    background: var(--bg-hover);
   }
 
   .search-trigger:hover {

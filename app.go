@@ -80,8 +80,15 @@ func (a *App) initBackend() {
 		return
 	}
 
+	maxMediaBytes := media.DefaultMaxBytes
+	if a.prefs != nil {
+		if mb := a.prefs.Get().CacheMaxMB; mb > 0 {
+			maxMediaBytes = int64(mb) << 20
+		}
+	}
+
 	mediaDir := filepath.Join(dataDir, "media-cache")
-	mediaMgr, err := media.NewManager(mediaDir, cache, media.DefaultMaxBytes, func(e media.MediaEvent) {
+	mediaMgr, err := media.NewManager(mediaDir, cache, maxMediaBytes, func(e media.MediaEvent) {
 		a.emit(eventWAMedia, e)
 	})
 	if err != nil {
@@ -117,6 +124,13 @@ func (a *App) initBackend() {
 		},
 		OnSync: func(e wa.SyncEvent) {
 			a.emit(eventWASync, e)
+			go a.refreshTrayUnread()
+		},
+		OnReaction: func(e wa.ReactionEvent) {
+			a.emit(eventWAReaction, e)
+		},
+		OnChatUpdate: func(e wa.ChatUpdateEvent) {
+			a.emit(eventWAChatUpdate, e)
 			go a.refreshTrayUnread()
 		},
 		SaveThumbnail: mediaMgr.SaveThumbnail,

@@ -5,6 +5,7 @@ import (
 	"log"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 
@@ -52,6 +53,17 @@ func (m *Manager) handleMessage(evt *events.Message) {
 			if err := m.cache.UpdatePushName(ctx, senderJID, evt.Info.PushName); err != nil {
 				log.Printf("wa: update push name from message failed: %v", err)
 			}
+		}
+	}
+
+	if evt.Message != nil {
+		if rxn := evt.Message.GetReactionMessage(); rxn != nil {
+			m.handleReactionMessage(ctx, evt, rxn)
+			return
+		}
+		if pm := evt.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waE2E.ProtocolMessage_REVOKE {
+			m.handleRevokeMessage(ctx, evt, pm)
+			return
 		}
 	}
 

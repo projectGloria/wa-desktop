@@ -1,3 +1,26 @@
+export namespace main {
+	
+	export class AppSettings {
+	    theme: string;
+	    notificationsEnabled: boolean;
+	    startMinimized: boolean;
+	    cacheMaxMB: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new AppSettings(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.theme = source["theme"];
+	        this.notificationsEnabled = source["notificationsEnabled"];
+	        this.startMinimized = source["startMinimized"];
+	        this.cacheMaxMB = source["cacheMaxMB"];
+	    }
+	}
+
+}
+
 export namespace media {
 	
 	export class CacheStats {
@@ -73,6 +96,22 @@ export namespace store {
 	        this.updatedAt = source["updatedAt"];
 	    }
 	}
+	export class Reaction {
+	    senderJid: string;
+	    emoji: string;
+	    timestamp?: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new Reaction(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.senderJid = source["senderJid"];
+	        this.emoji = source["emoji"];
+	        this.timestamp = source["timestamp"];
+	    }
+	}
 	export class MessageMedia {
 	    mime: string;
 	    size: number;
@@ -119,6 +158,7 @@ export namespace store {
 	    edited?: boolean;
 	    deleted?: boolean;
 	    media?: MessageMedia;
+	    reactions?: Reaction[];
 	
 	    static createFrom(source: any = {}) {
 	        return new Message(source);
@@ -141,6 +181,7 @@ export namespace store {
 	        this.edited = source["edited"];
 	        this.deleted = source["deleted"];
 	        this.media = this.convertValues(source["media"], MessageMedia);
+	        this.reactions = this.convertValues(source["reactions"], Reaction);
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -162,6 +203,31 @@ export namespace store {
 		}
 	}
 	
+	
+	export class SearchHit {
+	    chatId: string;
+	    chatName: string;
+	    messageId: string;
+	    senderName?: string;
+	    body: string;
+	    timestamp: number;
+	    fromMe: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new SearchHit(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.chatId = source["chatId"];
+	        this.chatName = source["chatName"];
+	        this.messageId = source["messageId"];
+	        this.senderName = source["senderName"];
+	        this.body = source["body"];
+	        this.timestamp = source["timestamp"];
+	        this.fromMe = source["fromMe"];
+	    }
+	}
 	export class Stats {
 	    chats: number;
 	    messages: number;
@@ -182,6 +248,67 @@ export namespace store {
 }
 
 export namespace wa {
+	
+	export class GroupParticipantInfo {
+	    jid: string;
+	    name: string;
+	    phone?: string;
+	    isAdmin: boolean;
+	    isSuperAdmin: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new GroupParticipantInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.jid = source["jid"];
+	        this.name = source["name"];
+	        this.phone = source["phone"];
+	        this.isAdmin = source["isAdmin"];
+	        this.isSuperAdmin = source["isSuperAdmin"];
+	    }
+	}
+	export class GroupInfo {
+	    jid: string;
+	    name: string;
+	    topic: string;
+	    createdAt: number;
+	    participantCount: number;
+	    participants: GroupParticipantInfo[];
+	
+	    static createFrom(source: any = {}) {
+	        return new GroupInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.jid = source["jid"];
+	        this.name = source["name"];
+	        this.topic = source["topic"];
+	        this.createdAt = source["createdAt"];
+	        this.participantCount = source["participantCount"];
+	        this.participants = this.convertValues(source["participants"], GroupParticipantInfo);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
 	
 	export class QREvent {
 	    event: string;

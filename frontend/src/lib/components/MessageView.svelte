@@ -9,8 +9,15 @@
     formatJidLabel,
   } from '../utils/format'
   import Avatar from './Avatar.svelte'
+  import GroupInfoDrawer from './GroupInfoDrawer.svelte'
   import MessageBubble from './MessageBubble.svelte'
   import MessageComposer from './MessageComposer.svelte'
+
+  interface Props {
+    onOpenSearch: () => void
+  }
+
+  let { onOpenSearch }: Props = $props()
 
   type VirtualRow =
     | { kind: 'date'; key: string; label: string }
@@ -36,9 +43,15 @@
   let dragDepth = 0
   let dragOver = $state(false)
   let lightbox = $state<{ url: string; caption: string } | null>(null)
+  let groupInfoOpen = $state(false)
+  let headerMenuOpen = $state(false)
 
   let activeChat = $derived(chatsStore.activeChat)
   let isGroup = $derived(activeChat?.isGroup ?? false)
+
+  function isChatMuted(chat: store.Chat): boolean {
+    return chat.muteUntil === -1 || chat.muteUntil > Math.floor(Date.now() / 1000)
+  }
 
   let rows = $derived.by<VirtualRow[]>(() => {
     const msgs = chatsStore.messages
@@ -87,6 +100,7 @@
     }
     if (m.replyToId) h += 46
     if (isGroup && !m.fromMe && !row.grouped) h += 18
+    if (m.reactions && m.reactions.length > 0 && !m.deleted) h += 26
     return h
   }
 
@@ -275,6 +289,8 @@
     const seq = chatsStore.chatSwitchSeq
     if (seq === 0) return
     untrack(() => {
+      groupInfoOpen = false
+      headerMenuOpen = false
       readyForOlder = false
       measuredHeights.clear()
       heightVersion += 1
@@ -308,8 +324,31 @@
       }
     })
   })
+
+  // Remeasure a message row whenever its reactions change so pills never overlap the next bubble
+  $effect(() => {
+    const seq = chatsStore.reactionSeq
+    if (seq === 0) return
+    untrack(() => {
+      const msgId = chatsStore.lastReactedMsgId
+      if (!msgId) return
+      const key = `msg:${msgId}`
+      void tick().then(() => {
+        requestAnimationFrame(() => {
+          remeasureRow(key)
+        })
+      })
+    })
+  })
 </script>
 
+<svelte:window
+  onclick={() => {
+    if (headerMenuOpen) headerMenuOpen = false
+  }}
+/>
+
+<div class="conversation-shell">
 <section
   class="message-pane"
   ondragenter={handleDragEnter}
@@ -326,16 +365,137 @@
   {:else}
     {@const title = displayChatName(activeChat.name, activeChat.id)}
     <header class="chat-header">
-      <Avatar jid={activeChat.id} label={title} size={36} />
-      <div class="header-meta">
-        <div class="header-title">{title}</div>
-        {#if chatsStore.activeTypingLabel}
-          <div class="header-sub typing">{chatsStore.activeTypingLabel}</div>
-        {:else}
-          <div class="header-sub">
-            {activeChat.isGroup ? 'Group chat' : formatJidLabel(activeChat.id)}
-          </div>
+      <div class="header-main">
+        <Avatar jid={activeChat.id} label={title} size={36} />
+        <div class="header-meta">
+          <div class="header-title">{title}</div>
+          {#if chatsStore.activeTypingLabel}
+            <div class="header-sub typing">{chatsStore.activeTypingLabel}</div>
+          {:else}
+            <div class="header-sub">
+              {activeChat.isGroup ? 'Group chat' : formatJidLabel(activeChat.id)}
+            </div>
+          {/if}
+        </div>
+      </div>
+      <div class="header-actions">
+        <button
+          type="button"
+          class="hdr-btn"
+          title="Search messages (Ctrl+Shift+F)"
+          aria-label="Search messages"
+          onclick={onOpenSearch}
+        >
+          🔍
+        </button>
+        {#if activeChat.isGroup}
+          <button
+            type="button"
+            class="hdr-btn"
+            class:active={groupInfoOpen}
+            title="Group info & participants"
+            aria-label="Group info"
+            onclick={() => (groupInfoOpen = !groupInfoOpen)}
+          >
+            ℹ
+          </button>
         {/if}
+        <div class="hdr-menu-wrap">
+          <button
+            type="button"
+            class="hdr-btn"
+            class:active={headerMenuOpen}
+            title="Chat actions (Pin, Mute, Archive)"
+            aria-label="Chat actions"
+            onclick={(e) => {
+              e.stopPropagation()
+              headerMenuOpen = !headerMenuOpen
+            }}
+          >
+            ⋮
+          </button>
+          {#if headerMenuOpen}
+            <div
+              class="hdr-menu"
+              role="menu"
+              tabindex="-1"
+              onclick={(e) => e.stopPropagation()}
+              onkeydown={(e) => {
+                if (e.key === 'Escape') headerMenuOpen = false
+              }}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onclick={(e) => {
+                  e.stopPropagation()
+                  headerMenuOpen = false
+                  void chatsStore.togglePin(activeChat)
+                }}
+              >
+                {activeChat.pinned > 0 ? 'Unpin chat' : 'Pin chat'}
+              </button>
+              {#if isChatMuted(activeChat)}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onclick={(e) => {
+                    e.stopPropagation()
+                    headerMenuOpen = false
+                    void chatsStore.setMute(activeChat, false, 0)
+                  }}
+                >
+                  Unmute notifications
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onclick={(e) => {
+                    e.stopPropagation()
+                    headerMenuOpen = false
+                    void chatsStore.setMute(activeChat, true, 8 * 3600)
+                  }}
+                >
+                  Mute for 8 hours
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onclick={(e) => {
+                    e.stopPropagation()
+                    headerMenuOpen = false
+                    void chatsStore.setMute(activeChat, true, 7 * 24 * 3600)
+                  }}
+                >
+                  Mute for 1 week
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onclick={(e) => {
+                    e.stopPropagation()
+                    headerMenuOpen = false
+                    void chatsStore.setMute(activeChat, true, 0)
+                  }}
+                >
+                  Mute always
+                </button>
+              {/if}
+              <button
+                type="button"
+                role="menuitem"
+                onclick={(e) => {
+                  e.stopPropagation()
+                  headerMenuOpen = false
+                  void chatsStore.toggleArchive(activeChat)
+                }}
+              >
+                {activeChat.archived ? 'Unarchive chat' : 'Archive chat'}
+              </button>
+            </div>
+          {/if}
+        </div>
       </div>
     </header>
 
@@ -366,7 +526,10 @@
                   message={row.message}
                   {isGroup}
                   grouped={row.grouped}
+                  selfJID={chatsStore.selfJID}
                   onReply={(m) => chatsStore.setReplyTo(m)}
+                  onReact={(m, emoji) => void chatsStore.reactToMessage(m, emoji)}
+                  onDelete={(m, forEveryone) => void chatsStore.deleteMessage(m, forEveryone)}
                   onOpenLightbox={(url, caption) => (lightbox = { url, caption })}
                   onMediaLoaded={() => remeasureRow(row.key)}
                 />
@@ -411,7 +574,23 @@
   {/if}
 </section>
 
+{#if groupInfoOpen && activeChat?.isGroup}
+  <GroupInfoDrawer
+    chatId={activeChat.id}
+    chatName={displayChatName(activeChat.name, activeChat.id)}
+    onClose={() => (groupInfoOpen = false)}
+  />
+{/if}
+</div>
+
 <style>
+  .conversation-shell {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    display: flex;
+  }
+
   .message-pane {
     position: relative;
     flex: 1;
@@ -458,13 +637,78 @@
 
   .chat-header {
     height: 54px;
-    padding: 0 18px;
+    padding: 0 16px;
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 12px;
     background-color: var(--bg-panel);
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
+  }
+
+  .header-main {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .hdr-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    color: var(--text-secondary);
+    transition: background-color 100ms ease, color 100ms ease;
+  }
+
+  .hdr-btn:hover,
+  .hdr-btn.active {
+    background-color: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .hdr-menu-wrap {
+    position: relative;
+  }
+
+  .hdr-menu {
+    position: absolute;
+    top: 38px;
+    right: 0;
+    min-width: 176px;
+    padding: 4px;
+    border-radius: 8px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    display: flex;
+    flex-direction: column;
+    z-index: 60;
+  }
+
+  .hdr-menu button {
+    text-align: left;
+    padding: 7px 10px;
+    border-radius: 5px;
+    font-size: 12.5px;
+    color: var(--text-primary);
+  }
+
+  .hdr-menu button:hover {
+    background: var(--bg-hover);
   }
 
   .header-meta {

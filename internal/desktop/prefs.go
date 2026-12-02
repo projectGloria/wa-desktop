@@ -14,18 +14,23 @@ const (
 	DefaultWindowHeight = 740
 	MinWindowWidth      = 720
 	MinWindowHeight     = 500
+	DefaultCacheMaxMB   = 250
+	MinCacheMaxMB       = 50
+	MaxCacheMaxMB       = 2048
 )
 
 // Prefs holds persisted local desktop preferences and last window geometry.
 type Prefs struct {
-	WindowX              int  `json:"windowX"`
-	WindowY              int  `json:"windowY"`
-	WindowWidth          int  `json:"windowWidth"`
-	WindowHeight         int  `json:"windowHeight"`
-	WindowHasPos         bool `json:"windowHasPos"`
-	WindowMaximised      bool `json:"windowMaximised"`
-	StartMinimized       bool `json:"startMinimized"`
-	NotificationsEnabled bool `json:"notificationsEnabled"`
+	WindowX              int    `json:"windowX"`
+	WindowY              int    `json:"windowY"`
+	WindowWidth          int    `json:"windowWidth"`
+	WindowHeight         int    `json:"windowHeight"`
+	WindowHasPos         bool   `json:"windowHasPos"`
+	WindowMaximised      bool   `json:"windowMaximised"`
+	StartMinimized       bool   `json:"startMinimized"`
+	NotificationsEnabled bool   `json:"notificationsEnabled"`
+	Theme                string `json:"theme"`
+	CacheMaxMB           int    `json:"cacheMaxMB"`
 }
 
 // DefaultPrefs returns safe initial preferences.
@@ -34,6 +39,8 @@ func DefaultPrefs() Prefs {
 		WindowWidth:          DefaultWindowWidth,
 		WindowHeight:         DefaultWindowHeight,
 		NotificationsEnabled: true,
+		Theme:                "dark",
+		CacheMaxMB:           DefaultCacheMaxMB,
 	}
 }
 
@@ -131,6 +138,14 @@ func sanitizePrefs(p Prefs) Prefs {
 		p.WindowHasPos = false
 		p.WindowX = 0
 		p.WindowY = 0
+	}
+	switch p.Theme {
+	case "dark", "light", "claude-light", "claude-dark":
+	default:
+		p.Theme = "dark"
+	}
+	if p.CacheMaxMB < MinCacheMaxMB || p.CacheMaxMB > MaxCacheMaxMB {
+		p.CacheMaxMB = DefaultCacheMaxMB
 	}
 	return p
 }

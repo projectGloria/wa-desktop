@@ -100,6 +100,13 @@ export function avatarInitials(label: string): string {
   return clean.slice(0, 2).toUpperCase()
 }
 
+export function formatFileSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
 export function senderColor(seed: string): string {
   let hash = 0
   for (let i = 0; i < seed.length; i++) {

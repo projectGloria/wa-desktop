@@ -1,0 +1,598 @@
+package wa
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"sort"
+	"strings"
+	"time"
+
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	waStore "go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+)
+
+// ReactionEvent is emitted when a reaction is added, updated, or removed on a message.
+type ReactionEvent struct {
+	ChatID    string `json:"chatId"`
+	MessageID string `json:"messageId"`
+	SenderJID string `json:"senderJid"`
+	Emoji     string `json:"emoji"`
+}
+
+// ChatUpdateEvent is emitted when chat metadata (pin/archive/mute) changes.
+type ChatUpdateEvent struct {
+	ChatID string `json:"chatId"`
+}
+
+// GroupParticipantInfo is a UI-friendly summary of a group participant.
+type GroupParticipantInfo struct {
+	JID          string `json:"jid"`
+	Name         string `json:"name"`
+	Phone        string `json:"phone,omitempty"`
+	IsAdmin      bool   `json:"isAdmin"`
+	IsSuperAdmin bool   `json:"isSuperAdmin"`
+}
+
+// GroupInfo is a UI-friendly summary of a WhatsApp group chat.
+type GroupInfo struct {
+	JID              string                 `json:"jid"`
+	Name             string                 `json:"name"`
+	Topic            string                 `json:"topic"`
+	CreatedAt        int64                  `json:"createdAt"`
+	ParticipantCount int                    `json:"participantCount"`
+	Participants     []GroupParticipantInfo `json:"participants"`
+}
+
+// SelfJID returns the canonical JID of the currently logged-in account, or "".
+func (m *Manager) SelfJID() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.client == nil || m.client.Store == nil || m.client.Store.ID == nil {
+		return ""
+	}
+	return canonicalJID(*m.client.Store.ID)
+}
+
+// GetGroupInfo fetches group metadata and participants from WhatsApp and resolves cached names.
+func (m *Manager) GetGroupInfo(ctx context.Context, chatID string) (*GroupInfo, error) {
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || !cli.IsConnected() {
+		return nil, errors.New("not connected to WhatsApp")
+	}
+
+	jid, err := types.ParseJID(chatID)
+	if err != nil {
+		return nil, fmt.Errorf("invalid group jid: %w", err)
+	}
+	if jid.Server != types.GroupServer {
+		return nil, errors.New("chat is not a group")
+	}
+
+	info, err := cli.GetGroupInfo(ctx, jid)
+	if err != nil {
+		return nil, fmt.Errorf("fetch group info: %w", err)
+	}
+
+	selfJID := m.SelfJID()
+	participants := make([]GroupParticipantInfo, 0, len(info.Participants))
+	for _, p := range info.Participants {
+		pj := canonicalJID(p.JID)
+		phone := ""
+		if !p.PhoneNumber.IsEmpty() {
+			phone = "+" + p.PhoneNumber.User
+		} else if p.JID.Server == types.DefaultUserServer {
+			phone = "+" + p.JID.User
+		}
+
+		name := strings.TrimSpace(p.DisplayName)
+		if name == "" && m.cache != nil {
+			if c, err := m.cache.GetContact(ctx, pj); err == nil && c != nil {
+				if c.FullName != "" {
+					name = c.FullName
+				} else if c.PushName != "" {
+					name = c.PushName
+				}
+			}
+			if name == "" && !p.PhoneNumber.IsEmpty() {
+				if c, err := m.cache.GetContact(ctx, canonicalJID(p.PhoneNumber)); err == nil && c != nil {
+					if c.FullName != "" {
+						name = c.FullName
+					} else if c.PushName != "" {
+						name = c.PushName
+					}
+				}
+			}
+		}
+		if pj == selfJID || (!p.PhoneNumber.IsEmpty() && canonicalJID(p.PhoneNumber) == selfJID) {
+			if name == "" {
+				name = "You"
+			} else {
+				name += " (You)"
+			}
+		}
+		if name == "" {
+			if phone != "" {
+				name = phone
+			} else {
+				name = pj
+			}
+		}
+
+		participants = append(participants, GroupParticipantInfo{
+			JID:          pj,
+			Name:         name,
+			Phone:        phone,
+			IsAdmin:      p.IsAdmin,
+			IsSuperAdmin: p.IsSuperAdmin,
+		})
+	}
+
+	// Sort owners first, then admins, then alphabetically.
+	sort.Slice(participants, func(i, j int) bool {
+		if participants[i].IsSuperAdmin != participants[j].IsSuperAdmin {
+			return participants[i].IsSuperAdmin
+		}
+		if participants[i].IsAdmin != participants[j].IsAdmin {
+			return participants[i].IsAdmin
+		}
+		return strings.ToLower(participants[i].Name) < strings.ToLower(participants[j].Name)
+	})
+
+	count := info.ParticipantCount
+	if count == 0 {
+		count = len(participants)
+	}
+
+	return &GroupInfo{
+		JID:              canonicalJID(info.JID),
+		Name:             info.Name,
+		Topic:            info.Topic,
+		CreatedAt:        info.GroupCreated.Unix(),
+		ParticipantCount: count,
+		Participants:     participants,
+	}, nil
+}
+
+// SendReaction sends (or removes when emoji == "") a reaction on targetMessageID and persists it locally.
+func (m *Manager) SendReaction(ctx context.Context, chatID, targetMsgID, targetSenderJID, emoji string) error {
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || !cli.IsConnected() || cli.Store == nil || cli.Store.ID == nil {
+		return errors.New("not connected to WhatsApp")
+	}
+
+	chatJID, err := types.ParseJID(chatID)
+	if err != nil {
+		return fmt.Errorf("invalid chat jid: %w", err)
+	}
+	var senderJID types.JID
+	if targetSenderJID != "" {
+		if parsed, err := types.ParseJID(targetSenderJID); err == nil {
+			senderJID = parsed
+		}
+	}
+
+	rxnMsg := cli.BuildReaction(chatJID, senderJID, types.MessageID(targetMsgID), emoji)
+	if _, err := cli.SendMessage(ctx, chatJID, rxnMsg); err != nil {
+		return fmt.Errorf("send reaction: %w", err)
+	}
+
+	selfJID := canonicalJID(*cli.Store.ID)
+	canonChat := canonicalJID(chatJID)
+	if m.cache != nil {
+		if err := m.cache.UpsertReaction(ctx, canonChat, targetMsgID, selfJID, emoji, time.Now().Unix()); err != nil {
+			log.Printf("wa: persist sent reaction failed: %v", err)
+		}
+	}
+	if m.cb.OnReaction != nil {
+		m.cb.OnReaction(ReactionEvent{
+			ChatID:    canonChat,
+			MessageID: targetMsgID,
+			SenderJID: selfJID,
+			Emoji:     emoji,
+		})
+	}
+	return nil
+}
+
+// DeleteMessage deletes a message locally ("delete for me") or revokes it for everyone.
+func (m *Manager) DeleteMessage(ctx context.Context, chatID, messageID string, forEveryone bool) error {
+	if m.cache == nil {
+		return errors.New("cache unavailable")
+	}
+	if !forEveryone {
+		if err := m.cache.DeleteMessageForMe(ctx, chatID, messageID); err != nil {
+			return err
+		}
+		if m.cb.OnMessage != nil {
+			m.cb.OnMessage(MessageEvent{ChatID: chatID, MessageID: messageID})
+		}
+		return nil
+	}
+
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || !cli.IsConnected() {
+		return errors.New("not connected to WhatsApp")
+	}
+
+	chatJID, err := types.ParseJID(chatID)
+	if err != nil {
+		return fmt.Errorf("invalid chat jid: %w", err)
+	}
+	revokeMsg := cli.BuildRevoke(chatJID, types.EmptyJID, types.MessageID(messageID))
+	if _, err := cli.SendMessage(ctx, chatJID, revokeMsg); err != nil {
+		return fmt.Errorf("revoke message: %w", err)
+	}
+	if err := m.cache.MarkMessageDeleted(ctx, canonicalJID(chatJID), messageID); err != nil {
+		log.Printf("wa: mark revoked message deleted failed: %v", err)
+	}
+	if m.cb.OnMessage != nil {
+		m.cb.OnMessage(MessageEvent{ChatID: canonicalJID(chatJID), MessageID: messageID})
+	}
+	return nil
+}
+
+// SetChatPin pins or unpins a chat via WhatsApp app state and updates local cache.
+func (m *Manager) SetChatPin(ctx context.Context, chatID string, pinned bool) error {
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || !cli.IsConnected() {
+		return errors.New("not connected to WhatsApp")
+	}
+	jid, err := types.ParseJID(chatID)
+	if err != nil {
+		return fmt.Errorf("invalid chat jid: %w", err)
+	}
+
+	opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	patch := appstate.BuildPin(jid.ToNonAD(), pinned)
+	if err := sendAppStateWithSync(opCtx, cli, patch); err != nil {
+		log.Printf("wa: send pin state failed (chat=%s): %v", chatID, err)
+		return fmt.Errorf("pin chat: %w", err)
+	}
+	var pinTS int64
+	if pinned {
+		pinTS = time.Now().Unix()
+	}
+	m.applyChatPinCache(opCtx, cli, jid, pinTS, true)
+	return nil
+}
+
+// SetChatArchive archives or unarchives a chat via WhatsApp app state and updates local cache.
+func (m *Manager) SetChatArchive(ctx context.Context, chatID string, archived bool) error {
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || !cli.IsConnected() {
+		return errors.New("not connected to WhatsApp")
+	}
+	jid, err := types.ParseJID(chatID)
+	if err != nil {
+		return fmt.Errorf("invalid chat jid: %w", err)
+	}
+
+	opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	patch := appstate.BuildArchive(jid.ToNonAD(), archived, time.Time{}, nil)
+	if err := sendAppStateWithSync(opCtx, cli, patch); err != nil {
+		log.Printf("wa: send archive state failed (chat=%s): %v", chatID, err)
+		return fmt.Errorf("archive chat: %w", err)
+	}
+	m.applyChatArchiveCache(opCtx, cli, jid, archived, true)
+	return nil
+}
+
+// SetChatMute mutes (durationSec == 0 means forever) or unmutes a chat via WhatsApp app state.
+func (m *Manager) SetChatMute(ctx context.Context, chatID string, mute bool, durationSec int64) error {
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || !cli.IsConnected() {
+		return errors.New("not connected to WhatsApp")
+	}
+	jid, err := types.ParseJID(chatID)
+	if err != nil {
+		return fmt.Errorf("invalid chat jid: %w", err)
+	}
+
+	opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	dur := time.Duration(durationSec) * time.Second
+	patch := appstate.BuildMute(jid.ToNonAD(), mute, dur)
+	if err := sendAppStateWithSync(opCtx, cli, patch); err != nil {
+		log.Printf("wa: send mute state failed (chat=%s): %v", chatID, err)
+		return fmt.Errorf("mute chat: %w", err)
+	}
+	var muteUntil int64
+	if mute {
+		if durationSec <= 0 {
+			muteUntil = -1
+		} else {
+			muteUntil = time.Now().Unix() + durationSec
+		}
+	}
+	m.applyChatMuteCache(opCtx, cli, jid, muteUntil, true)
+	return nil
+}
+
+func sendAppStateWithSync(ctx context.Context, cli *whatsmeow.Client, patch appstate.PatchInfo) error {
+	// Sync incremental patches first so local version/hash matches server.
+	if err := cli.FetchAppState(ctx, patch.Type, false, false); err != nil {
+		log.Printf("wa: pre-send fetch appstate %s: %v", patch.Type, err)
+	}
+	if err := cli.SendAppState(ctx, patch); err != nil {
+		// Retry once after an explicit incremental fetch in case another device raced us.
+		if fetchErr := cli.FetchAppState(ctx, patch.Type, false, false); fetchErr == nil {
+			if retryErr := cli.SendAppState(ctx, patch); retryErr == nil {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func alternateChatJID(ctx context.Context, cli *whatsmeow.Client, jid types.JID) types.JID {
+	if cli == nil || cli.Store == nil || cli.Store.LIDs == nil {
+		return types.EmptyJID
+	}
+	switch jid.Server {
+	case types.HiddenUserServer:
+		if pn, err := cli.Store.LIDs.GetPNForLID(ctx, jid); err == nil && !pn.IsEmpty() {
+			return pn.ToNonAD()
+		}
+	case types.DefaultUserServer:
+		if lid, err := cli.Store.LIDs.GetLIDForPN(ctx, jid); err == nil && !lid.IsEmpty() {
+			return lid.ToNonAD()
+		}
+	}
+	return types.EmptyJID
+}
+
+func (m *Manager) chatIDCandidates(ctx context.Context, cli *whatsmeow.Client, jid types.JID) []string {
+	primary := canonicalJID(jid)
+	if primary == "" {
+		return nil
+	}
+	ids := []string{primary}
+	if alt := alternateChatJID(ctx, cli, jid); !alt.IsEmpty() {
+		if altID := canonicalJID(alt); altID != "" && altID != primary {
+			ids = append(ids, altID)
+		}
+	}
+	return ids
+}
+
+func (m *Manager) applyChatPinCache(ctx context.Context, cli *whatsmeow.Client, jid types.JID, pinTS int64, emit bool) {
+	if m.cache == nil {
+		return
+	}
+	for _, id := range m.chatIDCandidates(ctx, cli, jid) {
+		if err := m.cache.SetChatPinned(ctx, id, pinTS); err != nil {
+			log.Printf("wa: set chat pinned cache (%s): %v", id, err)
+			continue
+		}
+		if emit && m.cb.OnChatUpdate != nil {
+			m.cb.OnChatUpdate(ChatUpdateEvent{ChatID: id})
+		}
+	}
+}
+
+func (m *Manager) applyChatArchiveCache(ctx context.Context, cli *whatsmeow.Client, jid types.JID, archived bool, emit bool) {
+	if m.cache == nil {
+		return
+	}
+	for _, id := range m.chatIDCandidates(ctx, cli, jid) {
+		if err := m.cache.SetChatArchived(ctx, id, archived); err != nil {
+			log.Printf("wa: set chat archived cache (%s): %v", id, err)
+			continue
+		}
+		if emit && m.cb.OnChatUpdate != nil {
+			m.cb.OnChatUpdate(ChatUpdateEvent{ChatID: id})
+		}
+	}
+}
+
+func (m *Manager) applyChatMuteCache(ctx context.Context, cli *whatsmeow.Client, jid types.JID, muteUntil int64, emit bool) {
+	if m.cache == nil {
+		return
+	}
+	for _, id := range m.chatIDCandidates(ctx, cli, jid) {
+		if err := m.cache.SetChatMuted(ctx, id, muteUntil); err != nil {
+			log.Printf("wa: set chat muted cache (%s): %v", id, err)
+			continue
+		}
+		if emit && m.cb.OnChatUpdate != nil {
+			m.cb.OnChatUpdate(ChatUpdateEvent{ChatID: id})
+		}
+	}
+}
+
+// syncChatSettingsFromStore fetches incremental appstate updates for regular_low/regular_high
+// (when fetchRemote is true) and mirrors whatsmeow's ChatSettings into our local cache DB.
+func (m *Manager) syncChatSettingsFromStore(cli *whatsmeow.Client, fetchRemote bool) {
+	if cli == nil || cli.Store == nil || cli.Store.ChatSettings == nil || m.cache == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	if fetchRemote && cli.IsConnected() {
+		for _, name := range []appstate.WAPatchName{appstate.WAPatchRegularLow, appstate.WAPatchRegularHigh} {
+			if err := cli.FetchAppState(ctx, name, false, false); err != nil {
+				log.Printf("wa: fetch appstate %s: %v", name, err)
+			}
+		}
+	}
+
+	chatIDs, err := m.cache.ListAllChatIDs(ctx)
+	if err != nil {
+		log.Printf("wa: list chats for settings sync: %v", err)
+		return
+	}
+
+	changed := false
+	now := time.Now().Unix()
+	for _, chatID := range chatIDs {
+		jid, err := types.ParseJID(chatID)
+		if err != nil {
+			continue
+		}
+		cs, err := cli.Store.ChatSettings.GetChatSettings(ctx, jid)
+		if err != nil || !cs.Found {
+			if alt := alternateChatJID(ctx, cli, jid); !alt.IsEmpty() {
+				cs, err = cli.Store.ChatSettings.GetChatSettings(ctx, alt)
+			}
+		}
+		if err != nil || !cs.Found {
+			continue
+		}
+
+		var muteUntil int64
+		if !cs.MutedUntil.IsZero() {
+			if cs.MutedUntil.Equal(waStore.MutedForever) || cs.MutedUntil.Unix() < 0 {
+				muteUntil = -1
+			} else if u := cs.MutedUntil.Unix(); u > now {
+				muteUntil = u
+			}
+		}
+		if err := m.cache.SetChatMuted(ctx, chatID, muteUntil); err == nil {
+			changed = true
+		}
+		if err := m.cache.SetChatArchived(ctx, chatID, cs.Archived); err == nil {
+			changed = true
+		}
+		if cs.Pinned {
+			// Preserve existing pinned timestamp if already pinned so sort order stays stable.
+			existing, getErr := m.cache.GetChat(ctx, chatID)
+			if getErr != nil || existing == nil || existing.Pinned == 0 {
+				_ = m.cache.SetChatPinned(ctx, chatID, now)
+			}
+			changed = true
+		} else {
+			_ = m.cache.SetChatPinned(ctx, chatID, 0)
+			changed = true
+		}
+	}
+
+	if changed && m.cb.OnSync != nil {
+		m.cb.OnSync(SyncEvent{SyncType: "chat_settings"})
+	}
+}
+
+func (m *Manager) handleReactionMessage(ctx context.Context, evt *events.Message, rxn *waE2E.ReactionMessage) {
+	if m.cache == nil || rxn == nil || rxn.GetKey() == nil {
+		return
+	}
+	targetID := rxn.GetKey().GetID()
+	if targetID == "" {
+		return
+	}
+	chatID := canonicalJID(evt.Info.Chat)
+	senderJID := canonicalJID(evt.Info.Sender)
+	if evt.Info.IsFromMe {
+		if self := m.SelfJID(); self != "" {
+			senderJID = self
+		}
+	}
+	emoji := rxn.GetText()
+	ts := evt.Info.Timestamp.Unix()
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	if err := m.cache.UpsertReaction(ctx, chatID, targetID, senderJID, emoji, ts); err != nil {
+		log.Printf("wa: persist incoming reaction failed: %v", err)
+		return
+	}
+	if m.cb.OnReaction != nil {
+		m.cb.OnReaction(ReactionEvent{
+			ChatID:    chatID,
+			MessageID: targetID,
+			SenderJID: senderJID,
+			Emoji:     emoji,
+		})
+	}
+}
+
+func (m *Manager) handleRevokeMessage(ctx context.Context, evt *events.Message, protoMsg *waE2E.ProtocolMessage) {
+	if m.cache == nil || protoMsg == nil || protoMsg.GetKey() == nil {
+		return
+	}
+	targetID := protoMsg.GetKey().GetID()
+	if targetID == "" {
+		return
+	}
+	chatID := canonicalJID(evt.Info.Chat)
+	if err := m.cache.MarkMessageDeleted(ctx, chatID, targetID); err != nil {
+		log.Printf("wa: mark incoming revoke failed: %v", err)
+		return
+	}
+	if m.cb.OnMessage != nil {
+		m.cb.OnMessage(MessageEvent{ChatID: chatID, MessageID: targetID})
+	}
+}
+
+func (m *Manager) handleMuteEvent(evt *events.Mute) {
+	if m.cache == nil || evt == nil || evt.Action == nil {
+		return
+	}
+	var muteUntil int64
+	if evt.Action.GetMuted() {
+		raw := evt.Action.GetMuteEndTimestamp()
+		if raw <= 0 {
+			muteUntil = -1
+		} else if raw > 1e11 {
+			// WhatsApp MuteAction timestamps are in milliseconds.
+			muteUntil = raw / 1000
+		} else {
+			muteUntil = raw
+		}
+	}
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	m.applyChatMuteCache(context.Background(), cli, evt.JID, muteUntil, !evt.FromFullSync)
+}
+
+func (m *Manager) handleArchiveEvent(evt *events.Archive) {
+	if m.cache == nil || evt == nil || evt.Action == nil {
+		return
+	}
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	m.applyChatArchiveCache(context.Background(), cli, evt.JID, evt.Action.GetArchived(), !evt.FromFullSync)
+}
+
+func (m *Manager) handlePinEvent(evt *events.Pin) {
+	if m.cache == nil || evt == nil || evt.Action == nil {
+		return
+	}
+	var pinTS int64
+	if evt.Action.GetPinned() {
+		pinTS = evt.Timestamp.Unix()
+		if pinTS <= 0 {
+			pinTS = time.Now().Unix()
+		}
+	}
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	m.applyChatPinCache(context.Background(), cli, evt.JID, pinTS, !evt.FromFullSync)
+}

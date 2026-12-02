@@ -3,16 +3,34 @@
   import { formatJidLabel, formatTime, senderColor } from '../utils/format'
   import MediaContent from './MediaContent.svelte'
 
+  const QUICK_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏']
+
   interface Props {
     message: store.Message
     isGroup: boolean
     grouped: boolean
+    selfJID?: string
     onReply?: (message: store.Message) => void
+    onReact?: (message: store.Message, emoji: string) => void
+    onDelete?: (message: store.Message, forEveryone: boolean) => void
     onOpenLightbox?: (url: string, caption: string) => void
     onMediaLoaded?: () => void
   }
 
-  let { message, isGroup, grouped, onReply, onOpenLightbox, onMediaLoaded }: Props = $props()
+  let {
+    message,
+    isGroup,
+    grouped,
+    selfJID = '',
+    onReply,
+    onReact,
+    onDelete,
+    onOpenLightbox,
+    onMediaLoaded,
+  }: Props = $props()
+
+  let reactPickerOpen = $state(false)
+  let deleteMenuOpen = $state(false)
 
   let showSender = $derived(isGroup && !message.fromMe && !grouped)
   let senderLabel = $derived(message.senderName || formatJidLabel(message.senderJid))
@@ -31,82 +49,239 @@
   let quoteAuthor = $derived(
     message.replyToSender ? formatJidLabel(message.replyToSender) : 'Quoted message',
   )
+
+  let reactionGroups = $derived.by(() => {
+    const list = message.reactions ?? []
+    if (list.length === 0) return []
+    const byEmoji = new Map<string, { emoji: string; count: number; mine: boolean }>()
+    for (const r of list) {
+      const existing = byEmoji.get(r.emoji)
+      const isMine = Boolean(selfJID && r.senderJid === selfJID)
+      if (existing) {
+        existing.count += 1
+        if (isMine) existing.mine = true
+      } else {
+        byEmoji.set(r.emoji, { emoji: r.emoji, count: 1, mine: isMine })
+      }
+    }
+    return Array.from(byEmoji.values())
+  })
+
+  function chooseEmoji(emoji: string): void {
+    reactPickerOpen = false
+    onReact?.(message, emoji)
+  }
+
+  function chooseDelete(forEveryone: boolean): void {
+    deleteMenuOpen = false
+    onDelete?.(message, forEveryone)
+  }
 </script>
 
-<div class="msg-row" class:from-me={message.fromMe} class:grouped>
-  {#if message.fromMe && onReply && !message.deleted}
-    <button
-      type="button"
-      class="reply-btn"
-      title="Reply"
-      aria-label="Reply to message"
-      onclick={() => onReply(message)}
-    >
-      ↩
-    </button>
-  {/if}
-
-  <div class="bubble" class:from-me={message.fromMe} class:grouped class:sticker={isSticker}>
-    {#if showSender}
-      <div class="sender" style:color={senderColor(message.senderJid)}>
-        {senderLabel}
-      </div>
-    {/if}
-
-    {#if message.replyToId}
-      <div class="quote" style:border-left-color={senderColor(message.replyToSender || message.replyToId)}>
-        <div class="quote-author">{quoteAuthor}</div>
-        <div class="quote-preview">{message.replyToPreview || 'Message'}</div>
-      </div>
-    {/if}
-
-    {#if message.deleted}
-      <p class="body deleted">This message was deleted</p>
-    {:else}
-      {#if isMedia}
-        <MediaContent {message} {onOpenLightbox} {onMediaLoaded} />
-      {/if}
-      {#if showBody}
-        <p class="body">{message.body}</p>
-      {/if}
-    {/if}
-
-    <div class="meta">
-      {#if message.edited}
-        <span class="edited">edited</span>
-      {/if}
-      <span class="time">{formatTime(message.timestamp)}</span>
-      {#if message.fromMe}
-        <span
-          class="ticks"
-          class:read={message.status === 'read' || message.status === 'played'}
-          class:failed={message.status === 'failed'}
-          title={message.status || 'sent'}
-        >
-          {#if message.status === 'failed'}
-            !
-          {:else if message.status === 'pending'}
-            ◷
-          {:else if message.status === 'read' || message.status === 'played' || message.status === 'delivered'}
-            ✓✓
-          {:else}
-            ✓
+<div
+  class="msg-row"
+  class:from-me={message.fromMe}
+  class:grouped
+  class:has-reactions={reactionGroups.length > 0}
+  onmouseleave={() => {
+    reactPickerOpen = false
+    deleteMenuOpen = false
+  }}
+  role="presentation"
+>
+  {#if message.fromMe && !message.deleted}
+    <div class="actions">
+      {#if onDelete}
+        <div class="popover-anchor">
+          <button
+            type="button"
+            class="action-btn"
+            title="Delete"
+            aria-label="Delete message"
+            onclick={() => {
+              deleteMenuOpen = !deleteMenuOpen
+              reactPickerOpen = false
+            }}
+          >
+            🗑
+          </button>
+          {#if deleteMenuOpen}
+            <div class="mini-menu right">
+              <button type="button" onclick={() => chooseDelete(false)}>Delete for me</button>
+              <button type="button" class="danger" onclick={() => chooseDelete(true)}>
+                Delete for everyone
+              </button>
+            </div>
           {/if}
-        </span>
+        </div>
+      {/if}
+      {#if onReact}
+        <div class="popover-anchor">
+          <button
+            type="button"
+            class="action-btn"
+            title="React"
+            aria-label="React to message"
+            onclick={() => {
+              reactPickerOpen = !reactPickerOpen
+              deleteMenuOpen = false
+            }}
+          >
+            ☺
+          </button>
+          {#if reactPickerOpen}
+            <div class="emoji-bar right">
+              {#each QUICK_EMOJIS as emoji (emoji)}
+                <button type="button" onclick={() => chooseEmoji(emoji)}>{emoji}</button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
+      {#if onReply}
+        <button
+          type="button"
+          class="action-btn"
+          title="Reply"
+          aria-label="Reply to message"
+          onclick={() => onReply(message)}
+        >
+          ↩
+        </button>
       {/if}
     </div>
+  {/if}
+
+  <div class="bubble-wrap" class:from-me={message.fromMe}>
+    <div class="bubble" class:from-me={message.fromMe} class:grouped class:sticker={isSticker}>
+      {#if showSender}
+        <div class="sender" style:color={senderColor(message.senderJid)}>
+          {senderLabel}
+        </div>
+      {/if}
+
+      {#if message.replyToId}
+        <div class="quote" style:border-left-color={senderColor(message.replyToSender || message.replyToId)}>
+          <div class="quote-author">{quoteAuthor}</div>
+          <div class="quote-preview">{message.replyToPreview || 'Message'}</div>
+        </div>
+      {/if}
+
+      {#if message.deleted}
+        <p class="body deleted">This message was deleted</p>
+      {:else}
+        {#if isMedia}
+          <MediaContent {message} {onOpenLightbox} {onMediaLoaded} />
+        {/if}
+        {#if showBody}
+          <p class="body">{message.body}</p>
+        {/if}
+      {/if}
+
+      <div class="meta">
+        {#if message.edited}
+          <span class="edited">edited</span>
+        {/if}
+        <span class="time">{formatTime(message.timestamp)}</span>
+        {#if message.fromMe}
+          <span
+            class="ticks"
+            class:read={message.status === 'read' || message.status === 'played'}
+            class:failed={message.status === 'failed'}
+            title={message.status || 'sent'}
+          >
+            {#if message.status === 'failed'}
+              !
+            {:else if message.status === 'pending'}
+              ◷
+            {:else if message.status === 'read' || message.status === 'played' || message.status === 'delivered'}
+              ✓✓
+            {:else}
+              ✓
+            {/if}
+          </span>
+        {/if}
+      </div>
+    </div>
+
+    {#if reactionGroups.length > 0 && !message.deleted}
+      <div class="reactions" class:from-me={message.fromMe}>
+        {#each reactionGroups as rg (rg.emoji)}
+          <button
+            type="button"
+            class="rxn-pill"
+            class:mine={rg.mine}
+            title={rg.mine ? 'Click to remove your reaction' : 'Click to react'}
+            onclick={() => onReact?.(message, rg.emoji)}
+          >
+            <span>{rg.emoji}</span>
+            {#if rg.count > 1}
+              <span class="rxn-count">{rg.count}</span>
+            {/if}
+          </button>
+        {/each}
+      </div>
+    {/if}
   </div>
 
-  {#if !message.fromMe && onReply && !message.deleted}
-    <button
-      type="button"
-      class="reply-btn"
-      title="Reply"
-      aria-label="Reply to message"
-      onclick={() => onReply(message)}
-    >
-      ↩
-    </button>
+  {#if !message.fromMe && !message.deleted}
+    <div class="actions">
+      {#if onReply}
+        <button
+          type="button"
+          class="action-btn"
+          title="Reply"
+          aria-label="Reply to message"
+          onclick={() => onReply(message)}
+        >
+          ↩
+        </button>
+      {/if}
+      {#if onReact}
+        <div class="popover-anchor">
+          <button
+            type="button"
+            class="action-btn"
+            title="React"
+            aria-label="React to message"
+            onclick={() => {
+              reactPickerOpen = !reactPickerOpen
+              deleteMenuOpen = false
+            }}
+          >
+            ☺
+          </button>
+          {#if reactPickerOpen}
+            <div class="emoji-bar left">
+              {#each QUICK_EMOJIS as emoji (emoji)}
+                <button type="button" onclick={() => chooseEmoji(emoji)}>{emoji}</button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
+      {#if onDelete}
+        <div class="popover-anchor">
+          <button
+            type="button"
+            class="action-btn"
+            title="Delete"
+            aria-label="Delete message"
+            onclick={() => {
+              deleteMenuOpen = !deleteMenuOpen
+              reactPickerOpen = false
+            }}
+          >
+            🗑
+          </button>
+          {#if deleteMenuOpen}
+            <div class="mini-menu left">
+              <button type="button" onclick={() => chooseDelete(false)}>Delete for me</button>
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </div>
   {/if}
 </div>
 
@@ -115,61 +290,193 @@
     display: flex;
     align-items: center;
     justify-content: flex-start;
-    gap: 6px;
-    padding: 4px 20px 2px;
+    gap: 4px;
+    padding: 5px 20px 4px;
   }
 
   .msg-row.grouped {
-    padding-top: 1px;
+    padding-top: 2px;
+  }
+
+  .msg-row.has-reactions {
+    padding-bottom: 8px;
   }
 
   .msg-row.from-me {
     justify-content: flex-end;
   }
 
-  .reply-btn {
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
     opacity: 0;
-    width: 26px;
-    height: 26px;
+    flex-shrink: 0;
+    transition: opacity 100ms ease;
+  }
+
+  .msg-row:hover .actions,
+  .actions:focus-within {
+    opacity: 1;
+  }
+
+  .action-btn {
+    width: 24px;
+    height: 24px;
     border-radius: 50%;
     display: flex;
     align-items: center;
     justify-content: center;
     color: var(--text-secondary);
     font-size: 13px;
-    flex-shrink: 0;
-    transition: opacity 100ms ease, background-color 100ms ease, color 100ms ease;
+    transition: background-color 100ms ease, color 100ms ease;
   }
 
-  .msg-row:hover .reply-btn,
-  .reply-btn:focus-visible {
-    opacity: 1;
-  }
-
-  .reply-btn:hover {
+  .action-btn:hover {
     background-color: var(--bg-elevated);
     color: var(--text-primary);
+  }
+
+  .popover-anchor {
+    position: relative;
+  }
+
+  .emoji-bar {
+    position: absolute;
+    bottom: 28px;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px 6px;
+    border-radius: 999px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+    z-index: 20;
+  }
+
+  .emoji-bar.right {
+    right: 0;
+  }
+
+  .emoji-bar.left {
+    left: 0;
+  }
+
+  .emoji-bar button {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    font-size: 15px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .emoji-bar button:hover {
+    background: var(--bg-hover);
+  }
+
+  .mini-menu {
+    position: absolute;
+    bottom: 28px;
+    min-width: 148px;
+    padding: 4px;
+    border-radius: 8px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    display: flex;
+    flex-direction: column;
+    z-index: 20;
+  }
+
+  .mini-menu.right {
+    right: 0;
+  }
+
+  .mini-menu.left {
+    left: 0;
+  }
+
+  .mini-menu button {
+    text-align: left;
+    padding: 6px 10px;
+    border-radius: 5px;
+    font-size: 12px;
+    color: var(--text-primary);
+    white-space: nowrap;
+  }
+
+  .mini-menu button:hover {
+    background: var(--bg-hover);
+  }
+
+  .mini-menu button.danger {
+    color: var(--danger);
+  }
+
+  .bubble-wrap {
+    max-width: min(68%, 560px);
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .bubble-wrap.from-me {
+    align-items: flex-end;
   }
 
   .bubble {
-    max-width: min(68%, 560px);
+    max-width: 100%;
     min-width: 84px;
     padding: 6px 10px 5px;
     border-radius: 8px;
-    background-color: var(--bg-elevated);
+    background-color: var(--bubble-in);
     color: var(--text-primary);
     user-select: text;
-    box-shadow: 0 1px 0.5px rgba(0, 0, 0, 0.25);
+    box-shadow: 0 1px 0.5px rgba(0, 0, 0, 0.18);
   }
 
   .bubble.from-me {
-    background-color: #005c4b;
+    background-color: var(--bubble-out);
   }
 
   .bubble.sticker {
     background-color: transparent;
     box-shadow: none;
     padding: 2px 4px;
+  }
+
+  .reactions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 3px;
+    padding: 0 4px;
+    z-index: 2;
+  }
+
+  .rxn-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    font-size: 12px;
+    line-height: 1.3;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  }
+
+  .rxn-pill.mine {
+    border-color: var(--accent);
+  }
+
+  .rxn-count {
+    font-size: 11px;
+    color: var(--text-secondary);
   }
 
   .sender {
@@ -183,7 +490,7 @@
     padding: 5px 8px;
     border-left: 3px solid var(--accent);
     border-radius: 4px;
-    background-color: rgba(0, 0, 0, 0.2);
+    background-color: rgba(0, 0, 0, 0.12);
     font-size: 12px;
   }
 
@@ -225,7 +532,7 @@
     gap: 4px;
     margin-top: 2px;
     font-size: 11px;
-    color: rgba(233, 237, 239, 0.62);
+    color: var(--text-secondary);
   }
 
   .edited {

@@ -10,7 +10,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 2
+const currentSchemaVersion = 3
 
 // Store owns the local SQLite message cache database.
 type Store struct {
@@ -75,6 +75,11 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("apply schema v2: %w", err)
 		}
 	}
+	if version < 3 {
+		if _, err := tx.ExecContext(ctx, schemaV3); err != nil {
+			return fmt.Errorf("apply schema v3: %w", err)
+		}
+	}
 
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d;", currentSchemaVersion)); err != nil {
 		return fmt.Errorf("set schema version: %w", err)
@@ -93,7 +98,7 @@ func (s *Store) Clear(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	for _, tbl := range []string{"media", "messages", "chats", "contacts"} {
+	for _, tbl := range []string{"reactions", "media", "messages", "chats", "contacts"} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
 			return fmt.Errorf("clear %s: %w", tbl, err)
 		}
@@ -184,4 +189,40 @@ ALTER TABLE media ADD COLUMN last_accessed   INTEGER NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS idx_media_lru
 	ON media (status, last_accessed ASC);
+`
+
+const schemaV3 = `
+CREATE TABLE IF NOT EXISTS reactions (
+	chat_id    TEXT NOT NULL,
+	message_id TEXT NOT NULL,
+	sender_jid TEXT NOT NULL,
+	emoji      TEXT NOT NULL,
+	timestamp  INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (chat_id, message_id, sender_jid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_reactions_msg
+	ON reactions (chat_id, message_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+	body,
+	content='messages',
+	content_rowid='rowid',
+	tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+	INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+	INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', old.rowid, old.body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF body ON messages BEGIN
+	INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', old.rowid, old.body);
+	INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
+END;
+
+INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
 `

@@ -1,5 +1,7 @@
 import { EventsOff, EventsOn } from '../../../wailsjs/runtime/runtime'
 import {
+  ClearMediaCache,
+  DeleteMessage,
   DownloadMedia,
   GetCacheStats,
   GetChat,
@@ -7,8 +9,11 @@ import {
   GetConnectionStatus,
   GetContact,
   GetCurrentQR,
+  GetGroupInfo,
   GetMediaCacheStats,
   GetMessages,
+  GetSelfJID,
+  GetSettings,
   Logout,
   MarkChatRead,
   OpenMediaFile,
@@ -16,12 +21,18 @@ import {
   Reconnect,
   RequestNewQR,
   SearchChats,
+  SearchMessages,
   SendLocalFile,
   SendMessage,
+  SendReaction,
   SendTyping,
   SetActiveChat,
+  SetChatArchive,
+  SetChatMute,
+  SetChatPin,
+  UpdateSettings,
 } from '../../../wailsjs/go/main/App'
-import type { media, store } from '../../../wailsjs/go/models'
+import type { main, media, store, wa } from '../../../wailsjs/go/models'
 
 export type ConnectionState = 'connecting' | 'online' | 'offline' | 'logged_out'
 
@@ -90,6 +101,8 @@ const EVENT_CONTACT = 'wa:contact'
 const EVENT_MEDIA = 'wa:media'
 const EVENT_FILEDROP = 'wa:filedrop'
 const EVENT_OPEN_CHAT = 'wa:open-chat'
+const EVENT_REACTION = 'wa:reaction'
+const EVENT_CHAT_UPDATE = 'wa:chat-update'
 
 function normalizeState(state: string): ConnectionState {
   if (
@@ -346,4 +359,70 @@ export function onOpenChatEvent(handler: (chatId: string) => void): () => void {
     }
   })
   return () => EventsOff(EVENT_OPEN_CHAT)
+}
+
+export interface ReactionEventPayload {
+  chatId: string
+  messageId: string
+  senderJid: string
+  emoji: string
+}
+
+export function onReactionEvent(handler: (evt: ReactionEventPayload) => void): () => void {
+  EventsOn(EVENT_REACTION, handler)
+  return () => EventsOff(EVENT_REACTION)
+}
+
+export function onChatUpdateEvent(handler: (evt: { chatId: string }) => void): () => void {
+  EventsOn(EVENT_CHAT_UPDATE, handler)
+  return () => EventsOff(EVENT_CHAT_UPDATE)
+}
+
+export function getSelfJID(): Promise<string> {
+  return GetSelfJID()
+}
+
+export function searchMessages(query: string, chatId = '', limit = 40): Promise<store.SearchHit[]> {
+  return SearchMessages(query, chatId, limit)
+}
+
+export function getGroupInfo(chatId: string): Promise<wa.GroupInfo | null> {
+  return GetGroupInfo(chatId)
+}
+
+export function sendReaction(
+  chatId: string,
+  messageId: string,
+  senderJid: string,
+  emoji: string,
+): Promise<void> {
+  return SendReaction(chatId, messageId, senderJid, emoji)
+}
+
+export function deleteMessage(chatId: string, messageId: string, forEveryone: boolean): Promise<void> {
+  return DeleteMessage(chatId, messageId, forEveryone)
+}
+
+export function setChatPin(chatId: string, pinned: boolean): Promise<void> {
+  return SetChatPin(chatId, pinned)
+}
+
+export function setChatArchive(chatId: string, archived: boolean): Promise<void> {
+  return SetChatArchive(chatId, archived)
+}
+
+export function setChatMute(chatId: string, mute: boolean, durationSec: number): Promise<void> {
+  return SetChatMute(chatId, mute, durationSec)
+}
+
+export function getSettings(): Promise<main.AppSettings> {
+  return GetSettings()
+}
+
+export function updateSettings(settings: main.AppSettings): Promise<main.AppSettings> {
+  return UpdateSettings(settings)
+}
+
+export function clearMediaCache(): Promise<media.CacheStats> {
+  return ClearMediaCache()
 }

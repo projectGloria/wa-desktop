@@ -46,6 +46,25 @@ type Message struct {
 	Edited         bool          `json:"edited,omitempty"`
 	Deleted        bool          `json:"deleted,omitempty"`
 	Media          *MessageMedia `json:"media,omitempty"`
+	Reactions      []Reaction    `json:"reactions,omitempty"`
+}
+
+// Reaction represents an emoji reaction on a message by a single sender.
+type Reaction struct {
+	SenderJID string `json:"senderJid"`
+	Emoji     string `json:"emoji"`
+	Timestamp int64  `json:"timestamp,omitempty"`
+}
+
+// SearchHit represents a single FTS5 full-text message search match.
+type SearchHit struct {
+	ChatID     string `json:"chatId"`
+	ChatName   string `json:"chatName"`
+	MessageID  string `json:"messageId"`
+	SenderName string `json:"senderName,omitempty"`
+	Body       string `json:"body"`
+	Timestamp  int64  `json:"timestamp"`
+	FromMe     bool   `json:"fromMe"`
 }
 
 // Contact represents a cached WhatsApp contact and its last known presence.

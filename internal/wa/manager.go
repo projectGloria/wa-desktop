@@ -57,6 +57,8 @@ type Callbacks struct {
 	OnTyping       func(TypingEvent)
 	OnContact      func(ContactEvent)
 	OnSync         func(SyncEvent)
+	OnReaction     func(ReactionEvent)
+	OnChatUpdate   func(ChatUpdateEvent)
 	SaveThumbnail  func(chatID, msgID string, jpegBytes []byte) (string, error)
 	StoreLocalFile func(chatID, msgID, srcPath, mimeType string) (string, int64, error)
 	OnClearMedia   func()
@@ -194,6 +196,7 @@ func (m *Manager) handleEvent(evt any) {
 					log.Printf("wa: send available presence failed: %v", err)
 				}
 			}()
+			go m.syncChatSettingsFromStore(cli, true)
 		}
 
 	case *events.Disconnected:
@@ -280,11 +283,21 @@ func (m *Manager) handleEvent(evt any) {
 	case *events.Contact:
 		m.handleContact(e)
 
+	case *events.Mute:
+		m.handleMuteEvent(e)
+
+	case *events.Archive:
+		m.handleArchiveEvent(e)
+
+	case *events.Pin:
+		m.handlePinEvent(e)
+
 	case *events.AppStateSyncComplete:
 		m.mu.Lock()
 		cli := m.client
 		m.mu.Unlock()
 		go m.syncContactsFromStore(cli)
+		go m.syncChatSettingsFromStore(cli, false)
 	}
 }
 

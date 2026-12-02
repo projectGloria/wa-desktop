@@ -152,6 +152,9 @@ LIMIT ?;
 	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
 		msgs[i], msgs[j] = msgs[j], msgs[i]
 	}
+	if err := s.attachReactions(ctx, chatID, msgs); err != nil {
+		return nil, err
+	}
 	return msgs, nil
 }
 
@@ -177,6 +180,10 @@ WHERE m.chat_id = ? AND m.id = ?;
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get message: %w", err)
+	}
+	rxns, rErr := s.ListReactionsForMessage(ctx, chatID, msgID)
+	if rErr == nil && len(rxns) > 0 {
+		m.Reactions = rxns
 	}
 	return &m, nil
 }
@@ -401,4 +408,23 @@ WHERE archived = 0 AND unread_count > 0;
 		return 0, fmt.Errorf("total unread: %w", err)
 	}
 	return total, nil
+}
+
+// ListAllChatIDs returns all cached chat IDs (used to mirror whatsmeow ChatSettings on connect).
+func (s *Store) ListAllChatIDs(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM chats;`)
+	if err != nil {
+		return nil, fmt.Errorf("list chat ids: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan chat id: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }

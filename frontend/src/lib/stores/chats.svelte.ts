@@ -1,16 +1,20 @@
 import { store } from '../../../wailsjs/go/models'
 import {
+  deleteMessage as apiDeleteMessage,
   downloadMedia,
   getChat,
   getChats,
   getMessages,
+  getSelfJID,
   markChatRead,
   onBackendReady,
+  onChatUpdateEvent,
   onContactEvent,
   onFileDropEvent,
   onMediaEvent,
   onMessageEvent,
   onOpenChatEvent,
+  onReactionEvent,
   onReceiptEvent,
   onSyncEvent,
   onTypingEvent,
@@ -18,9 +22,14 @@ import {
   pickAndSendFile,
   sendLocalFile,
   sendMessage,
+  sendReaction as apiSendReaction,
   setActiveChat,
+  setChatArchive,
+  setChatMute,
+  setChatPin,
   uploadMediaFile,
   type MediaEventPayload,
+  type ReactionEventPayload,
   type TypingEventPayload,
 } from '../api/wa'
 
@@ -51,6 +60,7 @@ class ChatsStore {
   chats = $state<store.Chat[]>([])
   hasMoreChats = $state(true)
   loadingChats = $state(false)
+  selfJID = $state('')
 
   activeChatId = $state<string | null>(null)
   messages = $state<store.Message[]>([])
@@ -67,6 +77,11 @@ class ChatsStore {
 
   liveMessageSeq = $state(0)
   chatSwitchSeq = $state(0)
+  reactionSeq = $state(0)
+  lastReactedMsgId = ''
+  toast = $state<{ text: string; isError?: boolean } | null>(null)
+
+  private toastTimer: ReturnType<typeof setTimeout> | null = null
 
   private syncDebounce: ReturnType<typeof setTimeout> | null = null
   private typingTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -84,6 +99,7 @@ class ChatsStore {
 
   init(): () => void {
     const offReady = onBackendReady(() => {
+      void this.refreshSelfJID()
       void this.reloadChats()
     })
     const offSync = onSyncEvent(() => {
@@ -112,7 +128,14 @@ class ChatsStore {
     const offOpenChat = onOpenChatEvent((chatId) => {
       void this.selectChat(chatId)
     })
+    const offReaction = onReactionEvent((evt) => {
+      this.handleReactionEvent(evt)
+    })
+    const offChatUpdate = onChatUpdateEvent((evt) => {
+      if (evt?.chatId) void this.refreshChat(evt.chatId)
+    })
 
+    void this.refreshSelfJID()
     void this.reloadChats()
 
     return () => {
@@ -133,6 +156,8 @@ class ChatsStore {
       offMedia()
       offDrop()
       offOpenChat()
+      offReaction()
+      offChatUpdate()
     }
   }
 
@@ -502,6 +527,134 @@ class ChatsStore {
     })
     if (changed) {
       this.messages = next
+    }
+  }
+
+  private async refreshSelfJID(): Promise<void> {
+    try {
+      const jid = await getSelfJID()
+      if (jid) this.selfJID = jid
+    } catch {
+      // Ignore while initializing
+    }
+  }
+
+  private async refreshChat(chatId: string): Promise<void> {
+    try {
+      const updated = await getChat(chatId)
+      if (!updated) return
+      const idx = this.chats.findIndex((c) => c.id === chatId)
+      if (idx === -1) {
+        this.chats = [updated, ...this.chats].sort(compareChats)
+      } else {
+        const copy = this.chats.slice()
+        copy[idx] = updated
+        this.chats = copy.sort(compareChats)
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  private handleReactionEvent(evt: ReactionEventPayload): void {
+    if (this.activeChatId !== evt.chatId) return
+    let changed = false
+    const next = this.messages.map((m) => {
+      if (m.id !== evt.messageId) return m
+      changed = true
+      const existing = (m.reactions ?? []).filter((r) => r.senderJid !== evt.senderJid)
+      if (evt.emoji) {
+        existing.push({ senderJid: evt.senderJid, emoji: evt.emoji, timestamp: Math.floor(Date.now() / 1000) })
+      }
+      return store.Message.createFrom({ ...m, reactions: existing })
+    })
+    if (changed) {
+      this.messages = next
+      this.lastReactedMsgId = evt.messageId
+      this.reactionSeq += 1
+    }
+  }
+
+  showToast(text: string, isError = false): void {
+    if (isError) {
+      console.error('[wa-desktop]', text)
+    }
+    if (this.toastTimer) clearTimeout(this.toastTimer)
+    this.toast = { text, isError }
+    this.toastTimer = setTimeout(() => {
+      this.toastTimer = null
+      this.toast = null
+    }, isError ? 5000 : 2600)
+  }
+
+  async reactToMessage(msg: store.Message, emoji: string): Promise<void> {
+    const mine = (msg.reactions ?? []).find((r) => r.senderJid === this.selfJID)
+    const nextEmoji = mine?.emoji === emoji ? '' : emoji
+    const senderForTarget = msg.fromMe ? '' : msg.senderJid
+    try {
+      await apiSendReaction(msg.chatId, msg.id, senderForTarget, nextEmoji)
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err)
+      this.sendError = text
+      this.showToast(text, true)
+    }
+  }
+
+  async deleteMessage(msg: store.Message, forEveryone: boolean): Promise<void> {
+    try {
+      await apiDeleteMessage(msg.chatId, msg.id, forEveryone)
+      if (this.activeChatId === msg.chatId) {
+        if (!forEveryone) {
+          this.messages = this.messages.filter((m) => m.id !== msg.id)
+        } else {
+          this.messages = this.messages.map((m) =>
+            m.id === msg.id
+              ? store.Message.createFrom({ ...m, deleted: true, body: '', reactions: [] })
+              : m,
+          )
+        }
+      }
+      await this.refreshChat(msg.chatId)
+      this.showToast(forEveryone ? 'Message deleted for everyone' : 'Message deleted for you')
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err)
+      this.sendError = text
+      this.showToast(text, true)
+    }
+  }
+
+  async togglePin(chat: store.Chat): Promise<void> {
+    const nextPinned = chat.pinned === 0
+    try {
+      await setChatPin(chat.id, nextPinned)
+      await this.refreshChat(chat.id)
+      this.showToast(nextPinned ? 'Chat pinned' : 'Chat unpinned')
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err)
+      this.showToast(text, true)
+    }
+  }
+
+  async toggleArchive(chat: store.Chat): Promise<void> {
+    const nextArchived = !chat.archived
+    try {
+      await setChatArchive(chat.id, nextArchived)
+      await this.refreshChat(chat.id)
+      this.showToast(nextArchived ? 'Chat archived' : 'Chat unarchived')
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err)
+      this.showToast(text, true)
+    }
+  }
+
+  async setMute(chat: store.Chat, mute: boolean, durationSec = 0): Promise<void> {
+    try {
+      await setChatMute(chat.id, mute, durationSec)
+      await this.refreshChat(chat.id)
+      this.showToast(mute ? 'Chat muted' : 'Chat unmuted')
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err)
+      this.showToast(text, true)
     }
   }
 }

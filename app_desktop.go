@@ -286,7 +286,7 @@ func (a *App) maybeNotify(evt wa.MessageEvent) {
 	if err != nil {
 		log.Printf("desktop: lookup chat for notification: %v", err)
 	}
-	if chat != nil && chat.MuteUntil > time.Now().Unix() {
+	if chat != nil && (chat.MuteUntil == -1 || chat.MuteUntil > time.Now().Unix()) {
 		return
 	}
 

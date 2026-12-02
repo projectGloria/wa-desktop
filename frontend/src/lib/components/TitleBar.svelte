@@ -9,6 +9,12 @@
   } from '../api/window'
   import { connection } from '../stores/connection.svelte'
 
+  interface Props {
+    onOpenSettings?: () => void
+  }
+
+  let { onOpenSettings }: Props = $props()
+
   let maximised = $state(false)
 
   const statusLabels: Record<string, string> = {
@@ -66,6 +72,18 @@
   </div>
 
   <div class="titlebar-controls">
+    {#if onOpenSettings}
+      <button
+        type="button"
+        class="control-btn"
+        aria-label="Settings"
+        title="Settings"
+        onclick={onOpenSettings}
+      >
+        ⚙
+      </button>
+    {/if}
+
     <button
       type="button"
       class="control-btn"

@@ -388,6 +388,23 @@ func (m *Manager) fetchAvatarOnce(ctx context.Context, jid, dst string) (string,
 	return dst, nil
 }
 
+// SetMaxBytes updates the disk cache size cap and triggers LRU eviction if needed.
+func (m *Manager) SetMaxBytes(maxBytes int64) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxBytes
+	}
+	m.mu.Lock()
+	m.maxBytes = maxBytes
+	m.mu.Unlock()
+	go m.evictIfNeeded()
+}
+
+func (m *Manager) currentMaxBytes() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.maxBytes
+}
+
 // evictIfNeeded removes least-recently-used media files when total cache size exceeds maxBytes.
 func (m *Manager) evictIfNeeded() {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -399,15 +416,16 @@ func (m *Manager) evictIfNeeded() {
 		return
 	}
 
+	maxBytes := m.currentMaxBytes()
 	var total int64
 	for _, r := range records {
 		total += r.Size
 	}
-	if total <= m.maxBytes {
+	if total <= maxBytes {
 		return
 	}
 
-	target := (m.maxBytes * 85) / 100
+	target := (maxBytes * 85) / 100
 	for _, r := range records {
 		if total <= target {
 			break
@@ -447,7 +465,7 @@ func (m *Manager) Stats() CacheStats {
 	}
 	return CacheStats{
 		UsedBytes: used,
-		MaxBytes:  m.maxBytes,
+		MaxBytes:  m.currentMaxBytes(),
 		FileCount: count,
 	}
 }
@@ -466,6 +484,21 @@ func (m *Manager) Clear() error {
 	m.mu.Lock()
 	m.avatarNeg = make(map[string]time.Time)
 	m.mu.Unlock()
+	return nil
+}
+
+// ClearCache removes all cached media files from disk and resets SQLite media rows to pending.
+func (m *Manager) ClearCache(ctx context.Context) error {
+	if err := m.Clear(); err != nil {
+		return err
+	}
+	records, err := m.store.ListReadyMediaLRU(ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		_ = m.store.MarkMediaEvicted(ctx, r.ChatID, r.MessageID)
+	}
 	return nil
 }
 
