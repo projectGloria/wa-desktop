@@ -10,6 +10,7 @@ import {
   onFileDropEvent,
   onMediaEvent,
   onMessageEvent,
+  onOpenChatEvent,
   onReceiptEvent,
   onSyncEvent,
   onTypingEvent,
@@ -17,6 +18,7 @@ import {
   pickAndSendFile,
   sendLocalFile,
   sendMessage,
+  setActiveChat,
   uploadMediaFile,
   type MediaEventPayload,
   type TypingEventPayload,
@@ -107,6 +109,9 @@ class ChatsStore {
         this.setPendingPath(evt.path, evt.name, evt.size)
       }
     })
+    const offOpenChat = onOpenChatEvent((chatId) => {
+      void this.selectChat(chatId)
+    })
 
     void this.reloadChats()
 
@@ -127,6 +132,7 @@ class ChatsStore {
       offTyping()
       offMedia()
       offDrop()
+      offOpenChat()
     }
   }
 
@@ -134,6 +140,7 @@ class ChatsStore {
     this.chats = []
     this.hasMoreChats = false
     this.activeChatId = null
+    void setActiveChat('').catch(() => {})
     this.messages = []
     this.hasMoreMessages = false
     this.replyTo = null
@@ -212,6 +219,7 @@ class ChatsStore {
   async selectChat(chatId: string): Promise<void> {
     const token = ++this.selectToken
     this.activeChatId = chatId
+    void setActiveChat(chatId).catch(() => {})
     this.replyTo = null
     this.pendingAttachment = null
     this.sendError = null

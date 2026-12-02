@@ -4,6 +4,7 @@
     closeWindow,
     isWindowMaximised,
     minimiseWindow,
+    saveWindowGeometry,
     toggleMaximiseWindow,
   } from '../api/window'
   import { connection } from '../stores/connection.svelte'
@@ -38,7 +39,8 @@
       resizeTimer = setTimeout(() => {
         resizeTimer = null
         void syncMaximisedState()
-      }, 150)
+        void saveWindowGeometry().catch(() => {})
+      }, 250)
     }
     window.addEventListener('resize', onResize)
     return () => {
@@ -106,7 +108,8 @@
     <button
       type="button"
       class="control-btn close-btn"
-      aria-label="Close"
+      aria-label="Hide to tray"
+      title="Hide to tray"
       onclick={closeWindow}
     >
       <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">

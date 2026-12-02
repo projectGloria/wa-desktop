@@ -5,6 +5,7 @@
   import MessageView from './lib/components/MessageView.svelte'
   import QuickSwitcher from './lib/components/QuickSwitcher.svelte'
   import TitleBar from './lib/components/TitleBar.svelte'
+  import { setWindowFocus } from './lib/api/window'
   import { chatsStore } from './lib/stores/chats.svelte'
   import { connection } from './lib/stores/connection.svelte'
 
@@ -12,6 +13,7 @@
 
   // Mount-only initialization: onMount never tracks reactive $state reads inside init/hydrate/reloadChats.
   onMount(() => {
+    void setWindowFocus(document.hasFocus()).catch(() => {})
     const offConn = connection.init()
     const offChats = chatsStore.init()
     return () => {
@@ -55,7 +57,11 @@
 
 <svelte:window
   onkeydown={handleWindowKeydown}
-  onfocus={() => void chatsStore.markActiveChatRead()}
+  onfocus={() => {
+    void setWindowFocus(true).catch(() => {})
+    void chatsStore.markActiveChatRead()
+  }}
+  onblur={() => void setWindowFocus(false).catch(() => {})}
   ondragover={(e) => e.preventDefault()}
   ondrop={(e) => e.preventDefault()}
 />

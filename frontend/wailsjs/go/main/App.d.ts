@@ -22,6 +22,8 @@ export function GetMediaCacheStats():Promise<media.CacheStats>;
 
 export function GetMessages(arg1:string,arg2:number,arg3:string,arg4:number):Promise<Array<store.Message>>;
 
+export function HideWindow():Promise<void>;
+
 export function IsWindowMaximised():Promise<boolean>;
 
 export function Logout():Promise<void>;
@@ -32,9 +34,13 @@ export function OpenMediaFile(arg1:string,arg2:string):Promise<void>;
 
 export function PickAndSendFile(arg1:string,arg2:string,arg3:string):Promise<store.Message>;
 
+export function QuitApp():Promise<void>;
+
 export function Reconnect():Promise<void>;
 
 export function RequestNewQR():Promise<void>;
+
+export function SaveWindowGeometry():Promise<void>;
 
 export function SearchChats(arg1:string,arg2:number):Promise<Array<store.Chat>>;
 
@@ -43,3 +49,11 @@ export function SendLocalFile(arg1:string,arg2:string,arg3:string,arg4:string):P
 export function SendMessage(arg1:string,arg2:string,arg3:string):Promise<store.Message>;
 
 export function SendTyping(arg1:string,arg2:boolean):Promise<void>;
+
+export function SetActiveChat(arg1:string):Promise<void>;
+
+export function SetWindowFocus(arg1:boolean):Promise<void>;
+
+export function ShowWindow():Promise<void>;
+
+export function ToggleWindow():Promise<void>;

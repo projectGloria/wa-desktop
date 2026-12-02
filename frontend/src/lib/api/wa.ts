@@ -19,6 +19,7 @@ import {
   SendLocalFile,
   SendMessage,
   SendTyping,
+  SetActiveChat,
 } from '../../../wailsjs/go/main/App'
 import type { media, store } from '../../../wailsjs/go/models'
 
@@ -88,6 +89,7 @@ const EVENT_SYNC = 'wa:sync'
 const EVENT_CONTACT = 'wa:contact'
 const EVENT_MEDIA = 'wa:media'
 const EVENT_FILEDROP = 'wa:filedrop'
+const EVENT_OPEN_CHAT = 'wa:open-chat'
 
 function normalizeState(state: string): ConnectionState {
   if (
@@ -331,4 +333,17 @@ export function onQREvent(handler: (qr: QRPayload) => void): () => void {
     })
   })
   return () => EventsOff(EVENT_QR)
+}
+
+export function setActiveChat(chatId: string): Promise<void> {
+  return SetActiveChat(chatId)
+}
+
+export function onOpenChatEvent(handler: (chatId: string) => void): () => void {
+  EventsOn(EVENT_OPEN_CHAT, (chatId: string) => {
+    if (typeof chatId === 'string' && chatId) {
+      handler(chatId)
+    }
+  })
+  return () => EventsOff(EVENT_OPEN_CHAT)
 }

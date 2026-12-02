@@ -5,12 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
+	"wa-desktop/internal/desktop"
 	"wa-desktop/internal/media"
 	"wa-desktop/internal/store"
 	"wa-desktop/internal/wa"
@@ -31,18 +32,34 @@ const (
 
 // App holds the application lifecycle context and Wails-bound methods.
 type App struct {
-	ctx context.Context
+	ctx     context.Context
+	prefs   *desktop.PrefsStore
+	iconPNG []byte
 
 	mu       sync.Mutex
 	cache    *store.Store
 	mediaMgr *media.Manager
 	waMgr    *wa.Manager
+	tray     *desktop.Tray
 	initErr  string
+
+	uiMu          sync.RWMutex
+	activeChatID  string
+	windowVisible atomic.Bool
+	windowFocused atomic.Bool
+	notifReady    atomic.Bool
+	quitting      atomic.Bool
 }
 
 // NewApp creates a new App instance.
-func NewApp() *App {
-	return &App{}
+func NewApp(prefs *desktop.PrefsStore, iconPNG []byte, startHidden bool) *App {
+	a := &App{
+		prefs:   prefs,
+		iconPNG: iconPNG,
+	}
+	a.windowVisible.Store(!startHidden)
+	a.windowFocused.Store(!startHidden)
+	return a
 }
 
 func (a *App) startup(ctx context.Context) {
@@ -51,13 +68,11 @@ func (a *App) startup(ctx context.Context) {
 }
 
 func (a *App) initBackend() {
-	cfgDir, err := os.UserConfigDir()
+	dataDir, err := desktop.DataDir()
 	if err != nil {
-		a.failInit(fmt.Errorf("resolve user config dir: %w", err))
+		a.failInit(err)
 		return
 	}
-
-	dataDir := filepath.Join(cfgDir, "wa-desktop")
 	cacheDB := filepath.Join(dataDir, "cache.db")
 	cache, err := store.Open(a.ctx, cacheDB)
 	if err != nil {
@@ -85,6 +100,8 @@ func (a *App) initBackend() {
 		},
 		OnMessage: func(e wa.MessageEvent) {
 			a.emit(eventWAMessage, e)
+			go a.refreshTrayUnread()
+			go a.maybeNotify(e)
 		},
 		OnReceipt: func(e wa.ReceiptEvent) {
 			a.emit(eventWAReceipt, e)
@@ -100,6 +117,7 @@ func (a *App) initBackend() {
 		},
 		OnSync: func(e wa.SyncEvent) {
 			a.emit(eventWASync, e)
+			go a.refreshTrayUnread()
 		},
 		SaveThumbnail: mediaMgr.SaveThumbnail,
 		StoreLocalFile: mediaMgr.StoreLocalFile,
@@ -124,6 +142,7 @@ func (a *App) initBackend() {
 	a.mu.Unlock()
 
 	a.emit(eventWAReady, true)
+	go a.refreshTrayUnread()
 
 	if err := mgr.Start(a.ctx); err != nil {
 		log.Printf("app: whatsapp start error: %v", err)
@@ -151,11 +170,19 @@ func (a *App) shutdown(ctx context.Context) {
 	a.mu.Lock()
 	mgr := a.waMgr
 	cache := a.cache
+	tray := a.tray
 	a.waMgr = nil
 	a.mediaMgr = nil
 	a.cache = nil
+	a.tray = nil
 	a.mu.Unlock()
 
+	if tray != nil {
+		tray.Close()
+	}
+	if a.notifReady.Load() && ctx != nil {
+		runtime.CleanupNotifications(ctx)
+	}
 	if mgr != nil {
 		mgr.Close()
 	}
@@ -307,7 +334,11 @@ func (a *App) MarkChatRead(chatID string) error {
 	if err != nil {
 		return err
 	}
-	return mgr.MarkChatRead(a.ctx, chatID)
+	if err := mgr.MarkChatRead(a.ctx, chatID); err != nil {
+		return err
+	}
+	go a.refreshTrayUnread()
+	return nil
 }
 
 func (a *App) manager() (*wa.Manager, error) {

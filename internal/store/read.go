@@ -388,3 +388,17 @@ SELECT
 	}
 	return st, nil
 }
+
+// TotalUnread returns the total unread message count across non-archived chats.
+func (s *Store) TotalUnread(ctx context.Context) (int, error) {
+	var total int
+	err := s.db.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(unread_count), 0)
+FROM chats
+WHERE archived = 0 AND unread_count > 0;
+`).Scan(&total)
+	if err != nil {
+		return 0, fmt.Errorf("total unread: %w", err)
+	}
+	return total, nil
+}

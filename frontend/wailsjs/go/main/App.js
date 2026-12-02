@@ -38,6 +38,10 @@ export function GetMessages(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['GetMessages'](arg1, arg2, arg3, arg4);
 }
 
+export function HideWindow() {
+  return window['go']['main']['App']['HideWindow']();
+}
+
 export function IsWindowMaximised() {
   return window['go']['main']['App']['IsWindowMaximised']();
 }
@@ -58,12 +62,20 @@ export function PickAndSendFile(arg1, arg2, arg3) {
   return window['go']['main']['App']['PickAndSendFile'](arg1, arg2, arg3);
 }
 
+export function QuitApp() {
+  return window['go']['main']['App']['QuitApp']();
+}
+
 export function Reconnect() {
   return window['go']['main']['App']['Reconnect']();
 }
 
 export function RequestNewQR() {
   return window['go']['main']['App']['RequestNewQR']();
+}
+
+export function SaveWindowGeometry() {
+  return window['go']['main']['App']['SaveWindowGeometry']();
 }
 
 export function SearchChats(arg1, arg2) {
@@ -80,4 +92,20 @@ export function SendMessage(arg1, arg2, arg3) {
 
 export function SendTyping(arg1, arg2) {
   return window['go']['main']['App']['SendTyping'](arg1, arg2);
+}
+
+export function SetActiveChat(arg1) {
+  return window['go']['main']['App']['SetActiveChat'](arg1);
+}
+
+export function SetWindowFocus(arg1) {
+  return window['go']['main']['App']['SetWindowFocus'](arg1);
+}
+
+export function ShowWindow() {
+  return window['go']['main']['App']['ShowWindow']();
+}
+
+export function ToggleWindow() {
+  return window['go']['main']['App']['ToggleWindow']();
 }
