@@ -86,6 +86,11 @@ export function formatJidLabel(jid: string): string {
   return user
 }
 
+export function replyAuthorFallback(jid?: string): string {
+  if (!jid) return 'Quoted message'
+  return jid.endsWith('@lid') ? 'Unknown contact' : formatJidLabel(jid)
+}
+
 export function formatChatSubtitle(chat: { id: string; isGroup: boolean; phone?: string }): string {
   if (chat.isGroup) return 'Group chat'
   if (chat.phone) return chat.phone

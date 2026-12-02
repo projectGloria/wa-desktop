@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { store } from '../../../wailsjs/go/models'
-  import { formatJidLabel, formatTime, senderColor } from '../utils/format'
+  import { replyAuthorFallback, formatJidLabel, formatTime, senderColor } from '../utils/format'
   import MediaContent from './MediaContent.svelte'
 
   const QUICK_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏']
@@ -91,7 +91,9 @@
       !(message.type === 'document' && message.media?.fileName && message.body === message.media.fileName),
   )
   let quoteAuthor = $derived(
-    message.replyToSender ? formatJidLabel(message.replyToSender) : 'Quoted message',
+    selfIDs.includes((message.replyToSender || '').split('@')[0])
+      ? 'You'
+      : message.replyToSenderName || replyAuthorFallback(message.replyToSender),
   )
 
   let reactionGroups = $derived.by(() => {

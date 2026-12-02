@@ -18,7 +18,7 @@ func (s *Store) ListChats(ctx context.Context, beforeTS int64, beforeID string, 
 		err  error
 	)
 
-	if beforeTS <= 0 {
+	if beforeID == "" && beforeTS <= 0 {
 		rows, err = s.db.QueryContext(ctx, `
 SELECT
 	c.id,
@@ -61,10 +61,10 @@ FROM chats c
 LEFT JOIN contacts ct ON ct.jid = c.id
 LEFT JOIN local_overrides lo ON lo.jid = c.id
 WHERE c.hidden = 0
-  AND ((c.last_message_ts < ?) OR (c.last_message_ts = ? AND c.id < ?))
+  AND (c.pinned, c.last_message_ts, c.id) < (COALESCE((SELECT pinned FROM chats WHERE id = ?), 0), ?, ?)
 ORDER BY c.pinned DESC, c.last_message_ts DESC, c.id DESC
 LIMIT ?;
-`, beforeTS, beforeTS, beforeID, limit)
+`, beforeID, beforeTS, beforeID, limit)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("list chats: %w", err)

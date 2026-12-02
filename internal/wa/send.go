@@ -60,38 +60,15 @@ func (m *Manager) SendText(ctx context.Context, chatID, text, replyToID string) 
 		Status:    "pending",
 	}
 
-	waMsg := &waE2E.Message{}
-	if replyToID != "" && m.cache != nil {
-		quoted, qErr := m.cache.GetMessage(ctx, localMsg.ChatID, replyToID)
-		if qErr != nil {
-			log.Printf("wa: lookup reply target failed: %v", qErr)
-		}
-		if quoted != nil {
-			localMsg.ReplyToID = quoted.ID
-			localMsg.ReplyToSender = quoted.SenderJID
-			localMsg.ReplyToPreview = truncatePreview(quoted.Body)
-			if localMsg.ReplyToPreview == "" && quoted.Type != "text" {
-				localMsg.ReplyToPreview = "[" + quoted.Type + "]"
-			}
-			participant := quoted.SenderJID
-			if participant == "" && quoted.FromMe {
-				participant = selfJID
-			}
-			waMsg.ExtendedTextMessage = &waE2E.ExtendedTextMessage{
-				Text: proto.String(text),
-				ContextInfo: &waE2E.ContextInfo{
-					StanzaID:    proto.String(quoted.ID),
-					Participant: proto.String(participant),
-					QuotedMessage: &waE2E.Message{
-						Conversation: proto.String(localMsg.ReplyToPreview),
-					},
-				},
-			}
-		} else {
-			waMsg.Conversation = proto.String(text)
-		}
-	} else {
-		waMsg.Conversation = proto.String(text)
+	ctxInfo, err := m.prepareReply(ctx, &localMsg, replyToID, selfJID)
+	if err != nil {
+		return store.Message{}, err
+	}
+	waMsg := &waE2E.Message{Conversation: proto.String(text)}
+	if ctxInfo != nil {
+		waMsg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String(text), ContextInfo: ctxInfo,
+		}}
 	}
 
 	if m.cache != nil {

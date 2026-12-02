@@ -21,7 +21,7 @@ import {
   onSyncEvent,
   onTypingEvent,
   openMediaFile,
-  pickAndSendFile,
+  pickAttachmentPath,
   pickCustomAvatar as apiPickCustomAvatar,
   sendLocalFile,
   sendMessage,
@@ -336,30 +336,32 @@ class ChatsStore {
     }
   }
 
-  async sendText(text: string): Promise<void> {
+  async sendText(text: string): Promise<boolean> {
     const chatId = this.activeChatId
     const trimmed = text.trim()
-    if (!chatId || !trimmed) return
+    if (!chatId || !trimmed) return false
 
-    const replyId = this.replyTo?.id ?? ''
-    this.replyTo = null
+    const reply = this.replyTo
+    const replyId = reply?.id ?? ''
     this.sendError = null
 
     try {
       await sendMessage(chatId, trimmed, replyId)
+      if (this.activeChatId === chatId && this.replyTo === reply) this.replyTo = null
+      return true
     } catch (err) {
-      this.sendError = err instanceof Error ? err.message : String(err)
+      if (this.activeChatId === chatId) this.sendError = err instanceof Error ? err.message : String(err)
+      return false
     }
   }
 
-  async sendPendingAttachment(caption: string): Promise<void> {
+  async sendPendingAttachment(caption: string): Promise<boolean> {
     const chatId = this.activeChatId
     const att = this.pendingAttachment
-    if (!chatId || !att || this.uploadingMedia) return
+    if (!chatId || !att || this.uploadingMedia) return false
 
-    const replyId = this.replyTo?.id ?? ''
-    this.pendingAttachment = null
-    this.replyTo = null
+    const reply = this.replyTo
+    const replyId = reply?.id ?? ''
     this.sendError = null
     this.uploadingMedia = true
 
@@ -369,29 +371,28 @@ class ChatsStore {
       } else {
         await uploadMediaFile(chatId, att.file, caption.trim(), replyId)
       }
+      if (this.pendingAttachment === att) this.pendingAttachment = null
+      if (this.activeChatId === chatId && this.replyTo === reply) this.replyTo = null
+      return true
     } catch (err) {
-      this.sendError = err instanceof Error ? err.message : String(err)
+      if (this.activeChatId === chatId) this.sendError = err instanceof Error ? err.message : String(err)
+      return false
     } finally {
       this.uploadingMedia = false
     }
   }
 
-  async pickAndSendFile(caption = ''): Promise<void> {
+  async pickAttachment(): Promise<boolean> {
     const chatId = this.activeChatId
-    if (!chatId || this.uploadingMedia) return
-
-    const replyId = this.replyTo?.id ?? ''
-    this.sendError = null
-    this.uploadingMedia = true
+    if (!chatId || this.uploadingMedia) return false
     try {
-      const sent = await pickAndSendFile(chatId, caption.trim(), replyId)
-      if (sent) {
-        this.replyTo = null
-      }
+      const path = await pickAttachmentPath()
+      if (!path || this.activeChatId !== chatId) return false
+      this.setPendingPath(path, path.split(/[\\/]/).pop() || path, 0)
+      return true
     } catch (err) {
-      this.sendError = err instanceof Error ? err.message : String(err)
-    } finally {
-      this.uploadingMedia = false
+      if (this.activeChatId === chatId) this.sendError = err instanceof Error ? err.message : String(err)
+      return false
     }
   }
 

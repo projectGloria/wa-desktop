@@ -94,6 +94,10 @@ export function PickAndSetGroupPhoto(arg1) {
   return window['go']['main']['App']['PickAndSetGroupPhoto'](arg1);
 }
 
+export function PickAttachmentPath() {
+  return window['go']['main']['App']['PickAttachmentPath']();
+}
+
 export function PickCustomAvatar(arg1) {
   return window['go']['main']['App']['PickCustomAvatar'](arg1);
 }

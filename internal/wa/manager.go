@@ -33,10 +33,12 @@ const (
 
 // Status is the small payload sent to the UI when connection state changes.
 type Status struct {
-	State    State  `json:"state"`
-	Phone    string `json:"phone,omitempty"`
-	PushName string `json:"pushName,omitempty"`
-	Error    string `json:"error,omitempty"`
+	State     State  `json:"state"`
+	Syncing   bool   `json:"syncing,omitempty"`
+	SyncError string `json:"syncError,omitempty"`
+	Phone     string `json:"phone,omitempty"`
+	PushName  string `json:"pushName,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
 // QREvent is the payload emitted during device linking.
@@ -66,12 +68,17 @@ type Callbacks struct {
 
 // Manager owns the whatsmeow client and its SQLite session store.
 type Manager struct {
-	mu        sync.Mutex
-	syncMu    sync.Mutex
-	container *sqlstore.Container
-	client    *whatsmeow.Client
-	cache     *store.Store
-	cb        Callbacks
+	mu              sync.Mutex
+	statusMu        sync.Mutex
+	offlineComplete bool
+	historyPending  int
+	historyTail     chan struct{}
+	historyCtx      context.Context
+	cancelHistory   context.CancelFunc
+	container       *sqlstore.Container
+	client          *whatsmeow.Client
+	cache           *store.Store
+	cb              Callbacks
 
 	status   Status
 	lastQR   QREvent
@@ -172,9 +179,12 @@ func (m *Manager) initClient(ctx context.Context) error {
 
 	cliLog := waLog.Stdout("WA", "WARN", false)
 	cli := whatsmeow.NewClient(device, cliLog)
+	cli.ManualHistorySyncDownload = true
+	cli.BackgroundEventCtx = ctx
 	cli.AddEventHandler(m.handleEvent)
 
 	m.mu.Lock()
+	m.historyCtx, m.cancelHistory = context.WithCancel(ctx)
 	m.client = cli
 	m.mu.Unlock()
 	return nil
@@ -199,6 +209,11 @@ func (m *Manager) handleEvent(evt any) {
 			go m.syncChatSettingsFromStore(cli, true)
 		}
 
+	case *events.OfflineSyncPreview:
+		m.updateStatus(func() { m.offlineComplete = false })
+	case *events.OfflineSyncCompleted:
+		m.updateStatus(func() { m.offlineComplete = true })
+
 	case *events.Disconnected:
 		m.mu.Lock()
 		closed := m.closed
@@ -217,6 +232,7 @@ func (m *Manager) handleEvent(evt any) {
 		})
 
 	case *events.LoggedOut:
+		m.stopHistory()
 		log.Printf("wa: logged out externally (onConnect=%v reason=%v)", e.OnConnect, e.Reason)
 		m.mu.Lock()
 		cli := m.client
@@ -263,10 +279,11 @@ func (m *Manager) handleEvent(evt any) {
 		})
 
 	case *events.Message:
-		m.handleMessage(e)
-
-	case *events.HistorySync:
-		m.handleHistorySync(e)
+		if notif := e.Message.GetProtocolMessage().GetHistorySyncNotification(); e.Info.IsFromMe && notif != nil {
+			m.queueHistoryDownload(notif)
+		} else {
+			m.handleMessage(e)
+		}
 
 	case *events.Receipt:
 		m.handleReceipt(e)
@@ -336,6 +353,7 @@ func (m *Manager) Logout(ctx context.Context) error {
 	m.client = nil
 	m.mu.Unlock()
 
+	m.stopHistory()
 	if cli != nil {
 		if err := cli.Logout(ctx); err != nil {
 			log.Printf("wa: server logout returned error (forcing local unlink): %v", err)
@@ -395,6 +413,7 @@ func (m *Manager) Close() {
 	m.container = nil
 	m.mu.Unlock()
 
+	m.stopHistory()
 	if cli != nil {
 		cli.Disconnect()
 	}
@@ -417,12 +436,28 @@ func (m *Manager) currentIdentityLocked() (string, string) {
 }
 
 func (m *Manager) setStatus(s Status) {
+	m.updateStatus(func() {
+		if s.State != StateOnline {
+			m.offlineComplete = false
+		} else {
+			s.SyncError = m.status.SyncError
+		}
+		m.status = s
+	})
+}
+
+// Serialize publication as the socket and the history worker can finish in either order.
+func (m *Manager) updateStatus(change func()) {
+	m.statusMu.Lock()
+	defer m.statusMu.Unlock()
 	m.mu.Lock()
-	m.status = s
-	cb := m.cb.OnStatus
+	before := m.status
+	change()
+	m.status.Syncing = m.status.State == StateOnline && (!m.offlineComplete || m.historyPending > 0)
+	next := m.status
 	m.mu.Unlock()
-	if cb != nil {
-		cb(s)
+	if next != before && m.cb.OnStatus != nil {
+		m.cb.OnStatus(next)
 	}
 }
 

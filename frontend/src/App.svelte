@@ -12,6 +12,7 @@
   import { connection } from './lib/stores/connection.svelte'
   import { settingsStore } from './lib/stores/settings.svelte'
 
+  let loadingMessages = $derived(connection.status.state === 'connecting' || connection.status.syncing)
   let quickSwitchOpen = $state(false)
   let searchOpen = $state(false)
   let settingsOpen = $state(false)
@@ -39,7 +40,7 @@
   })
 
   function handleWindowKeydown(e: KeyboardEvent): void {
-    if (connection.status.state === 'logged_out') return
+    if (loadingMessages || connection.status.state === 'logged_out') return
 
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
       e.preventDefault()
@@ -90,7 +91,15 @@
     <main class="login-shell">
       <LoginView />
     </main>
+  {:else if loadingMessages}
+    <main class="sync-screen" role="status" aria-live="polite">
+      <div class="sync-bubble" aria-hidden="true"><i></i><i></i><i></i></div>
+      <h1>{connection.status.state === 'connecting' ? 'Connecting to WhatsApp' : 'Syncing your messages'}</h1>
+    </main>
   {:else}
+    {#if connection.status.syncError}
+      <div class="sync-error" role="alert">{connection.status.syncError}</div>
+    {/if}
     <main class="workspace">
       <ChatList
         onOpenQuickSwitch={() => (quickSwitchOpen = true)}
@@ -149,6 +158,45 @@
     align-items: center;
     justify-content: center;
     padding: 24px;
+  }
+
+  .sync-screen {
+    flex: 1;
+    display: grid;
+    place-content: center;
+    justify-items: center;
+    gap: 18px;
+  }
+
+  .sync-screen h1 { font-size: 18px; font-weight: 500; }
+  .sync-error { padding: 8px 16px; color: var(--text-primary); background: var(--bg-panel); }
+
+  .sync-bubble {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    width: 64px;
+    height: 44px;
+    border-radius: 18px 18px 18px 4px;
+    background: var(--accent);
+  }
+
+  .sync-bubble i {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--bg-app);
+    animation: sync-pulse 1.2s ease-in-out infinite;
+  }
+  .sync-bubble i:nth-child(2) { animation-delay: 140ms; }
+  .sync-bubble i:nth-child(3) { animation-delay: 280ms; }
+  @keyframes sync-pulse {
+    0%, 60%, 100% { transform: translateY(0); }
+    30% { transform: translateY(-5px); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .sync-bubble i { animation: none; }
   }
 
   .workspace {

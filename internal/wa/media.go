@@ -170,11 +170,6 @@ func (m *Manager) SendMediaFile(
 	msgType, waMediaType := classifyMedia(mimeType)
 	caption = strings.TrimSpace(caption)
 
-	upResp, err := cli.Upload(ctx, data, waMediaType)
-	if err != nil {
-		return store.Message{}, fmt.Errorf("upload media: %w", err)
-	}
-
 	msgID := string(cli.GenerateMessageID())
 	now := time.Now().Unix()
 	selfJID := canonicalJID(*cli.Store.ID)
@@ -196,27 +191,13 @@ func (m *Manager) SendMediaFile(
 		Status:    "pending",
 	}
 
-	var ctxInfo *waE2E.ContextInfo
-	if replyToID != "" && m.cache != nil {
-		if quoted, qErr := m.cache.GetMessage(ctx, canonChat, replyToID); qErr == nil && quoted != nil {
-			localMsg.ReplyToID = quoted.ID
-			localMsg.ReplyToSender = quoted.SenderJID
-			localMsg.ReplyToPreview = truncatePreview(quoted.Body)
-			if localMsg.ReplyToPreview == "" && quoted.Type != "text" {
-				localMsg.ReplyToPreview = "[" + quoted.Type + "]"
-			}
-			participant := quoted.SenderJID
-			if participant == "" && quoted.FromMe {
-				participant = selfJID
-			}
-			ctxInfo = &waE2E.ContextInfo{
-				StanzaID:    proto.String(quoted.ID),
-				Participant: proto.String(participant),
-				QuotedMessage: &waE2E.Message{
-					Conversation: proto.String(localMsg.ReplyToPreview),
-				},
-			}
-		}
+	ctxInfo, err := m.prepareReply(ctx, &localMsg, replyToID, selfJID)
+	if err != nil {
+		return store.Message{}, err
+	}
+	upResp, err := cli.Upload(ctx, data, waMediaType)
+	if err != nil {
+		return store.Message{}, fmt.Errorf("upload media: %w", err)
 	}
 
 	waMsg, preview := buildOutgoingMediaMessage(msgType, mimeType, origName, caption, upResp, ctxInfo)

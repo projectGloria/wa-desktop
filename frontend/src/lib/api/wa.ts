@@ -20,6 +20,7 @@ import {
   MarkChatRead,
   OpenMediaFile,
   PickAndSendFile,
+  PickAttachmentPath,
   PickAndSetGroupPhoto,
   PickCustomAvatar,
   Reconnect,
@@ -47,6 +48,8 @@ export type ConnectionState = 'connecting' | 'online' | 'offline' | 'logged_out'
 
 export interface ConnectionStatus {
   state: ConnectionState
+  syncing?: boolean
+  syncError?: string
   phone?: string
   pushName?: string
   error?: string
@@ -222,6 +225,8 @@ export function downloadMedia(chatId: string, messageId: string): Promise<void> 
 export function openMediaFile(chatId: string, messageId: string): Promise<void> {
   return OpenMediaFile(chatId, messageId)
 }
+
+export const pickAttachmentPath = PickAttachmentPath
 
 export function pickAndSendFile(
   chatId: string,

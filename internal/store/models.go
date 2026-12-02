@@ -45,6 +45,7 @@ type Message struct {
 	Body           string        `json:"body"`
 	ReplyToID      string        `json:"replyToId,omitempty"`
 	ReplyToSender  string        `json:"replyToSender,omitempty"`
+	ReplyToSenderName string      `json:"replyToSenderName,omitempty"`
 	ReplyToPreview string        `json:"replyToPreview,omitempty"`
 	Status         string        `json:"status,omitempty"`
 	Edited         bool          `json:"edited,omitempty"`

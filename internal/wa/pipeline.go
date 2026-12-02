@@ -14,6 +14,7 @@ import (
 
 // Small event payloads emitted to the UI after SQLite persistence.
 type MessageEvent struct {
+	Notify    bool   `json:"-"`
 	ChatID    string `json:"chatId"`
 	MessageID string `json:"messageId"`
 }
@@ -81,34 +82,83 @@ func (m *Manager) handleMessage(evt *events.Message) {
 
 	if err := m.cache.UpsertMessage(ctx, msg, media, evt.Info.IsGroup, preview); err != nil {
 		log.Printf("wa: persist message failed (chat=%s): %v", msg.ChatID, err)
+		m.updateStatus(func() {
+			if !m.offlineComplete {
+				m.status.SyncError = "Some messages could not be saved."
+			}
+		})
 		return
 	}
 
 	if m.cb.OnMessage != nil {
-		m.cb.OnMessage(MessageEvent{ChatID: msg.ChatID, MessageID: msg.ID})
+		m.mu.Lock()
+		notify := m.offlineComplete && !m.status.Syncing && !evt.IsEdit && !evt.Info.IsFromMe && evt.SourceWebMsg == nil
+		m.mu.Unlock()
+		m.cb.OnMessage(MessageEvent{ChatID: msg.ChatID, MessageID: msg.ID, Notify: notify})
 	}
 }
 
-func (m *Manager) handleHistorySync(evt *events.HistorySync) {
-	if m.cache == nil || evt == nil || evt.Data == nil {
-		return
-	}
-
-	m.mu.Lock()
-	cli := m.client
-	m.mu.Unlock()
+// Register each history download before the socket can announce the end of offline delivery.
+func (m *Manager) queueHistoryDownload(notif *waE2E.HistorySyncNotification) {
+	var cli *whatsmeow.Client
+	var ctx context.Context
+	var previous chan struct{}
+	done := make(chan struct{})
+	m.updateStatus(func() {
+		cli = m.client
+		ctx = m.historyCtx
+		if cli == nil || ctx == nil || ctx.Err() != nil || m.closed {
+			cli = nil
+			return
+		}
+		previous, m.historyTail = m.historyTail, done
+		m.historyPending++
+	})
 	if cli == nil {
 		return
 	}
-
-	// Process history sync off the whatsmeow event goroutine so UI & live events never block.
-	go m.processHistorySync(cli, evt)
+	go func() {
+		defer close(done)
+		if previous != nil {
+			<-previous
+		}
+		err := ctx.Err()
+		if err == nil {
+			data, downloadErr := cli.DownloadHistorySync(ctx, notif, true)
+			err = downloadErr
+			if err == nil {
+				err = m.processHistorySync(ctx, cli, &events.HistorySync{Data: data})
+			}
+		}
+		m.updateStatus(func() {
+			m.historyPending--
+			if err != nil && ctx.Err() == nil && m.client == cli {
+				log.Printf("wa: history sync failed: %v", err)
+				m.status.SyncError = "Some message history could not be downloaded or saved."
+			}
+		})
+		if err == nil {
+			if err := cli.DeleteMedia(ctx, whatsmeow.MediaHistory, notif.GetDirectPath(), notif.GetFileEncSHA256(), notif.GetEncHandle()); err != nil {
+				log.Printf("wa: delete processed history download: %v", err)
+			}
+		}
+	}()
 }
 
-func (m *Manager) processHistorySync(cli *whatsmeow.Client, evt *events.HistorySync) {
-	m.syncMu.Lock()
-	defer m.syncMu.Unlock()
+// Drain queued writes before clearing the account cache or closing its database.
+func (m *Manager) stopHistory() {
+	m.mu.Lock()
+	if m.cancelHistory != nil {
+		m.cancelHistory()
+	}
+	tail := m.historyTail
+	m.mu.Unlock()
+	if tail != nil {
+		<-tail
+	}
+}
 
+func (m *Manager) processHistorySync(ctx context.Context, cli *whatsmeow.Client, evt *events.HistorySync) error {
 	data := evt.Data
 	contacts := make([]store.Contact, 0, len(data.GetPushnames()))
 	for _, pn := range data.GetPushnames() {
@@ -183,9 +233,8 @@ func (m *Manager) processHistorySync(cli *whatsmeow.Client, evt *events.HistoryS
 		chats = append(chats, ch)
 	}
 
-	if err := m.cache.UpsertHistoryBatch(context.Background(), chats, messages, contacts, mediaRows); err != nil {
-		log.Printf("wa: persist history sync batch failed: %v", err)
-		return
+	if err := m.cache.UpsertHistoryBatch(ctx, chats, messages, contacts, mediaRows); err != nil {
+		return err
 	}
 
 	if m.cb.OnSync != nil {
@@ -196,6 +245,7 @@ func (m *Manager) processHistorySync(cli *whatsmeow.Client, evt *events.HistoryS
 			MessagesAdded: len(messages),
 		})
 	}
+	return nil
 }
 
 func (m *Manager) handleReceipt(evt *events.Receipt) {

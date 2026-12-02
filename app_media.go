@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"os/exec"
 	"path/filepath"
@@ -52,28 +51,21 @@ func (a *App) OpenMediaFile(chatID, messageID string) error {
 	return openPathWithOS(path)
 }
 
-// PickAndSendFile opens a native file picker and sends the chosen file to chatID.
-// Returns nil when the user cancels the dialog.
-func (a *App) PickAndSendFile(chatID, caption, replyToID string) (*store.Message, error) {
+// PickAttachmentPath opens the native file picker and returns an empty path on cancel.
+func (a *App) PickAttachmentPath() (string, error) {
 	if a.ctx == nil {
-		return nil, errors.New("window context not ready")
+		return "", errors.New("window context not ready")
 	}
-	mgr, err := a.manager()
-	if err != nil {
+	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: "Select image or file to send"})
+}
+
+// PickAndSendFile opens the picker and sends the chosen file to chatID.
+func (a *App) PickAndSendFile(chatID, caption, replyToID string) (*store.Message, error) {
+	selected, err := a.PickAttachmentPath()
+	if err != nil || selected == "" {
 		return nil, err
 	}
-
-	selected, err := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
-		Title: "Select image or file to send",
-	})
-	if err != nil {
-		return nil, fmt.Errorf("open file dialog: %w", err)
-	}
-	if selected == "" {
-		return nil, nil
-	}
-
-	msg, err := mgr.SendMediaFile(a.ctx, chatID, selected, filepath.Base(selected), caption, replyToID)
+	msg, err := a.SendLocalFile(chatID, selected, caption, replyToID)
 	if err != nil {
 		return nil, err
 	}

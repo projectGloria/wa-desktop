@@ -77,3 +77,36 @@ func TestStoreCRUDAndCursorPagination(t *testing.T) {
 		t.Fatalf("unexpected contact: %+v err=%v", ct, err)
 	}
 }
+
+func TestChatPagesAcrossPinBoundary(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, row := range []struct {
+		id      string
+		pin, ts int
+	}{
+		{"p", 2, 0}, {"q", 1, 30}, {"b", 0, 80}, {"a", 0, 80},
+	} {
+		if _, err := st.db.Exec("INSERT INTO chats (id, pinned, last_message_ts) VALUES (?, ?, ?)", row.id, row.pin, row.ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var cursor Chat
+	for _, want := range []string{"p", "q", "b", "a", ""} {
+		page, err := st.ListChats(ctx, cursor.LastMessageTS, cursor.ID, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want == "" && len(page) == 0 {
+			break
+		}
+		if len(page) != 1 || page[0].ID != want {
+			t.Fatalf("after %q: want %q, got %+v", cursor.ID, want, page)
+		}
+		cursor = page[0]
+	}
+}

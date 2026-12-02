@@ -275,13 +275,34 @@ func (m *Manager) UpdateGroupPhoto(ctx context.Context, chatID string, jpegBytes
 	return nil
 }
 
-// ResolveMentions populates Message.Mentions for any @<digits> tokens found in message bodies or quoted previews.
-func (m *Manager) ResolveMentions(ctx context.Context, msgs []store.Message) {
+// ResolveMessageNames fills display names for senders, quoted authors and mentions.
+func (m *Manager) ResolveMessageNames(ctx context.Context, msgs []store.Message) {
 	if len(msgs) == 0 {
 		return
 	}
 	resolved := make(map[string]string)
+	resolve := func(digits string) string {
+		if name, ok := resolved[digits]; ok {
+			return name
+		}
+		name := m.resolveMentionDigits(ctx, digits)
+		resolved[digits] = name
+		return name
+	}
+	senderName := func(jid string) string {
+		parsed, err := types.ParseJID(jid)
+		if err != nil || (parsed.Server != types.DefaultUserServer && parsed.Server != types.HiddenUserServer) {
+			return ""
+		}
+		return resolve(parsed.User)
+	}
 	for i := range msgs {
+		if msgs[i].SenderName == "" && !msgs[i].FromMe {
+			msgs[i].SenderName = senderName(msgs[i].SenderJID)
+		}
+		if msgs[i].ReplyToSender != "" {
+			msgs[i].ReplyToSenderName = senderName(msgs[i].ReplyToSender)
+		}
 		var matches [][]string
 		if strings.Contains(msgs[i].Body, "@") {
 			matches = append(matches, mentionTokenRe.FindAllStringSubmatch(msgs[i].Body, -1)...)
@@ -294,11 +315,7 @@ func (m *Manager) ResolveMentions(ctx context.Context, msgs []store.Message) {
 		}
 		for _, match := range matches {
 			digits := match[1]
-			name, ok := resolved[digits]
-			if !ok {
-				name = m.resolveMentionDigits(ctx, digits)
-				resolved[digits] = name
-			}
+			name := resolve(digits)
 			if name != "" {
 				if msgs[i].Mentions == nil {
 					msgs[i].Mentions = make(map[string]string)

@@ -2,7 +2,7 @@
   import { sendTyping } from '../api/wa'
   import { chatsStore } from '../stores/chats.svelte'
   import { connection } from '../stores/connection.svelte'
-  import { formatJidLabel, senderColor } from '../utils/format'
+  import { replyAuthorFallback, senderColor } from '../utils/format'
 
   let text = $state('')
   let textareaEl = $state<HTMLTextAreaElement | null>(null)
@@ -13,10 +13,11 @@
   let stopTypingTimer: ReturnType<typeof setTimeout> | null = null
   let prevChatId: string | null = null
 
+  let submitting = $state(false)
   let online = $derived(connection.status.state === 'online')
   let hasAttachment = $derived(chatsStore.pendingAttachment !== null)
   let canSend = $derived(
-    online &&
+    online && !submitting &&
       !chatsStore.uploadingMedia &&
       chatsStore.activeChatId !== null &&
       (text.trim().length > 0 || hasAttachment),
@@ -76,13 +77,18 @@
     const payload = text
     const chatId = chatsStore.activeChatId
     const hasFile = chatsStore.pendingAttachment !== null
-    text = ''
+    submitting = true
     stopTyping(chatId)
-    queueMicrotask(resizeTextarea)
-    if (hasFile) {
-      await chatsStore.sendPendingAttachment(payload)
-    } else {
-      await chatsStore.sendText(payload)
+    try {
+      const sent = hasFile
+        ? await chatsStore.sendPendingAttachment(payload)
+        : await chatsStore.sendText(payload)
+      if (sent && chatsStore.activeChatId === chatId && text === payload) {
+        text = ''
+        queueMicrotask(resizeTextarea)
+      }
+    } finally {
+      submitting = false
     }
   }
 
@@ -163,7 +169,7 @@
 
   {#if chatsStore.replyTo}
     {@const r = chatsStore.replyTo}
-    {@const author = r.fromMe ? 'You' : r.senderName || formatJidLabel(r.senderJid)}
+    {@const author = r.fromMe ? 'You' : r.senderName || replyAuthorFallback(r.senderJid)}
     <div class="reply-bar" style:border-left-color={senderColor(r.senderJid || r.id)}>
       <div class="reply-info">
         <span class="reply-author">{author}</span>
@@ -209,8 +215,8 @@
       class="attach-btn"
       title="Attach image or file"
       aria-label="Attach image or file"
-      disabled={!online || chatsStore.uploadingMedia || chatsStore.activeChatId === null}
-      onclick={() => void chatsStore.pickAndSendFile(text)}
+      disabled={submitting || !online || chatsStore.uploadingMedia || chatsStore.activeChatId === null}
+      onclick={async () => { if (await chatsStore.pickAttachment()) await submit() }}
     >
       📎
     </button>
@@ -222,7 +228,7 @@
       onkeydown={handleKeydown}
       onpaste={handlePaste}
       rows="1"
-      disabled={!online || chatsStore.uploadingMedia}
+      disabled={submitting || !online || chatsStore.uploadingMedia}
       placeholder={online
         ? hasAttachment
           ? 'Add a caption (optional)…'

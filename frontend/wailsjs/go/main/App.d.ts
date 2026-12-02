@@ -51,6 +51,8 @@ export function PickAndSendFile(arg1:string,arg2:string,arg3:string):Promise<sto
 
 export function PickAndSetGroupPhoto(arg1:string):Promise<boolean>;
 
+export function PickAttachmentPath():Promise<string>;
+
 export function PickCustomAvatar(arg1:string):Promise<boolean>;
 
 export function QuitApp():Promise<void>;

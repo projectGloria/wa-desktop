@@ -24,10 +24,12 @@ class ConnectionStore {
   actionError = $state<string | null>(null)
 
   private statsTimer: ReturnType<typeof setTimeout> | null = null
+  private statusRevision = 0
   private statsInFlight = false
 
   init(): () => void {
     const offStatus = onConnectionStatus((next) => {
+      this.statusRevision++
       this.status = next
       if (next.state === 'online') {
         this.actionError = null
@@ -76,11 +78,12 @@ class ConnectionStore {
 
   private async hydrate(): Promise<void> {
     try {
+      const revision = this.statusRevision
       const [status, qr] = await Promise.all([
         getConnectionStatus(),
         getCurrentQR(),
       ])
-      this.status = status
+      if (revision === this.statusRevision) this.status = status
       this.qr = qr
       await this.refreshStats()
     } catch (err) {

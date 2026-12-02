@@ -161,6 +161,7 @@ export namespace store {
 	    body: string;
 	    replyToId?: string;
 	    replyToSender?: string;
+	    replyToSenderName?: string;
 	    replyToPreview?: string;
 	    status?: string;
 	    edited?: boolean;
@@ -185,6 +186,7 @@ export namespace store {
 	        this.body = source["body"];
 	        this.replyToId = source["replyToId"];
 	        this.replyToSender = source["replyToSender"];
+	        this.replyToSenderName = source["replyToSenderName"];
 	        this.replyToPreview = source["replyToPreview"];
 	        this.status = source["status"];
 	        this.edited = source["edited"];
@@ -346,6 +348,8 @@ export namespace wa {
 	}
 	export class Status {
 	    state: string;
+	    syncing?: boolean;
+	    syncError?: string;
 	    phone?: string;
 	    pushName?: string;
 	    error?: string;
@@ -357,6 +361,8 @@ export namespace wa {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.state = source["state"];
+	        this.syncing = source["syncing"];
+	        this.syncError = source["syncError"];
 	        this.phone = source["phone"];
 	        this.pushName = source["pushName"];
 	        this.error = source["error"];

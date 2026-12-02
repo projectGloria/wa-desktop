@@ -108,7 +108,9 @@ func (a *App) initBackend() {
 		OnMessage: func(e wa.MessageEvent) {
 			a.emit(eventWAMessage, e)
 			go a.refreshTrayUnread()
-			go a.maybeNotify(e)
+			if e.Notify {
+				go a.maybeNotify(e)
+			}
 		},
 		OnReceipt: func(e wa.ReceiptEvent) {
 			a.emit(eventWAReceipt, e)
@@ -353,7 +355,7 @@ func (a *App) GetMessages(chatID string, beforeTS int64, beforeID string, limit 
 	mgr := a.waMgr
 	a.mu.Unlock()
 	if mgr != nil {
-		mgr.ResolveMentions(a.ctx, msgs)
+		mgr.ResolveMessageNames(a.ctx, msgs)
 	}
 	return msgs, nil
 }
