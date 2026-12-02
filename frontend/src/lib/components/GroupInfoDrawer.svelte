@@ -1,44 +1,137 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import type { wa } from '../../../wailsjs/go/models'
-  import { getGroupInfo } from '../api/wa'
+  import { wa } from '../../../wailsjs/go/models'
+  import {
+    getGroupInfo,
+    pickAndSetGroupPhoto,
+    removeGroupPhoto,
+    updateGroupName,
+    updateGroupTopic,
+  } from '../api/wa'
+  import { chatsStore } from '../stores/chats.svelte'
   import Avatar from './Avatar.svelte'
 
   interface Props {
     chatId: string | null
     chatName: string
     onClose: () => void
+    onPreviewAvatar?: (url: string, caption: string) => void
   }
 
-  let { chatId, chatName, onClose }: Props = $props()
+  let { chatId, chatName, onClose, onPreviewAvatar }: Props = $props()
 
   let info = $state<wa.GroupInfo | null>(null)
   let loading = $state(false)
   let error = $state('')
+  let saving = $state(false)
+
+  let editingName = $state(false)
+  let nameDraft = $state('')
+  let editingTopic = $state(false)
+  let topicDraft = $state('')
+
+  async function loadInfo(id: string): Promise<void> {
+    loading = true
+    error = ''
+    try {
+      const res = await getGroupInfo(id)
+      if (chatId === id) info = res
+    } catch (err) {
+      if (chatId === id) error = err instanceof Error ? err.message : String(err)
+    } finally {
+      if (chatId === id) loading = false
+    }
+  }
 
   $effect(() => {
     const id = chatId
     if (!id) {
       info = null
       error = ''
+      editingName = false
+      editingTopic = false
       return
     }
     untrack(() => {
-      loading = true
-      error = ''
       info = null
-      void getGroupInfo(id)
-        .then((res) => {
-          if (chatId === id) info = res
-        })
-        .catch((err) => {
-          if (chatId === id) error = err instanceof Error ? err.message : String(err)
-        })
-        .finally(() => {
-          if (chatId === id) loading = false
-        })
+      editingName = false
+      editingTopic = false
+      void loadInfo(id)
     })
   })
+
+  function startEditName(): void {
+    nameDraft = info?.name || chatName
+    editingName = true
+  }
+
+  async function saveName(): Promise<void> {
+    if (!chatId || saving) return
+    const next = nameDraft.trim()
+    if (!next) return
+    saving = true
+    try {
+      await updateGroupName(chatId, next)
+      if (info) info = wa.GroupInfo.createFrom({ ...info, name: next })
+      editingName = false
+      chatsStore.showToast('Group name updated')
+    } catch (err) {
+      chatsStore.showToast(err instanceof Error ? err.message : String(err), true)
+    } finally {
+      saving = false
+    }
+  }
+
+  function startEditTopic(): void {
+    topicDraft = info?.topic ?? ''
+    editingTopic = true
+  }
+
+  async function saveTopic(): Promise<void> {
+    if (!chatId || saving) return
+    const next = topicDraft.trim()
+    saving = true
+    try {
+      await updateGroupTopic(chatId, next)
+      if (info) info = wa.GroupInfo.createFrom({ ...info, topic: next })
+      editingTopic = false
+      chatsStore.showToast('Group description updated')
+    } catch (err) {
+      chatsStore.showToast(err instanceof Error ? err.message : String(err), true)
+    } finally {
+      saving = false
+    }
+  }
+
+  async function changeGroupPhoto(): Promise<void> {
+    if (!chatId || saving) return
+    saving = true
+    try {
+      const updated = await pickAndSetGroupPhoto(chatId)
+      if (updated) {
+        chatsStore.bumpAvatarVersion(chatId)
+        chatsStore.showToast('Group icon updated')
+      }
+    } catch (err) {
+      chatsStore.showToast(err instanceof Error ? err.message : String(err), true)
+    } finally {
+      saving = false
+    }
+  }
+
+  async function clearGroupPhoto(): Promise<void> {
+    if (!chatId || saving) return
+    saving = true
+    try {
+      await removeGroupPhoto(chatId)
+      chatsStore.bumpAvatarVersion(chatId)
+      chatsStore.showToast('Group icon removed')
+    } catch (err) {
+      chatsStore.showToast(err instanceof Error ? err.message : String(err), true)
+    } finally {
+      saving = false
+    }
+  }
 </script>
 
 {#if chatId}
@@ -50,8 +143,65 @@
 
     <div class="drawer-body">
       <div class="hero">
-        <Avatar jid={chatId} label={info?.name || chatName} size={72} />
-        <div class="hero-name">{info?.name || chatName}</div>
+        <Avatar
+          jid={chatId}
+          label={info?.name || chatName}
+          size={76}
+          onPreview={onPreviewAvatar}
+        />
+
+        {#if info?.canEditInfo}
+          <div class="photo-actions">
+            <button type="button" class="mini-btn" disabled={saving} onclick={changeGroupPhoto}>
+              Change icon
+            </button>
+            <button type="button" class="mini-btn muted" disabled={saving} onclick={clearGroupPhoto}>
+              Remove
+            </button>
+          </div>
+        {/if}
+
+        {#if editingName}
+          <form
+            class="inline-form"
+            onsubmit={(e) => {
+              e.preventDefault()
+              void saveName()
+            }}
+          >
+            <input
+              type="text"
+              class="edit-input"
+              bind:value={nameDraft}
+              disabled={saving}
+              maxlength="100"
+              placeholder="Group name"
+            />
+            <div class="inline-actions">
+              <button type="button" class="mini-btn muted" onclick={() => (editingName = false)}>
+                Cancel
+              </button>
+              <button type="submit" class="mini-btn accent" disabled={saving || !nameDraft.trim()}>
+                Save
+              </button>
+            </div>
+          </form>
+        {:else}
+          <div class="hero-name-row">
+            <div class="hero-name">{info?.name || chatName}</div>
+            {#if info?.canEditInfo}
+              <button
+                type="button"
+                class="edit-link"
+                title="Edit group name"
+                onclick={startEditName}
+              >
+                Edit
+              </button>
+            {/if}
+          </div>
+        {/if}
+
         {#if info}
           <div class="hero-sub">Group · {info.participantCount} participants</div>
         {/if}
@@ -62,10 +212,39 @@
       {:else if error}
         <div class="status error">{error}</div>
       {:else if info}
-        {#if info.topic}
+        {#if info.topic || info.canEditInfo}
           <section class="section">
-            <div class="section-label">Description</div>
-            <p class="topic">{info.topic}</p>
+            <div class="section-head">
+              <div class="section-label">Description</div>
+              {#if info.canEditInfo && !editingTopic}
+                <button type="button" class="edit-link" onclick={startEditTopic}>
+                  {info.topic ? 'Edit' : 'Add'}
+                </button>
+              {/if}
+            </div>
+            {#if editingTopic}
+              <div class="inline-form">
+                <textarea
+                  class="edit-textarea"
+                  rows="3"
+                  bind:value={topicDraft}
+                  disabled={saving}
+                  placeholder="Write a group description…"
+                ></textarea>
+                <div class="inline-actions">
+                  <button type="button" class="mini-btn muted" onclick={() => (editingTopic = false)}>
+                    Cancel
+                  </button>
+                  <button type="button" class="mini-btn accent" disabled={saving} onclick={saveTopic}>
+                    Save
+                  </button>
+                </div>
+              </div>
+            {:else if info.topic}
+              <p class="topic">{info.topic}</p>
+            {:else}
+              <p class="topic empty">No description set.</p>
+            {/if}
           </section>
         {/if}
 
@@ -74,7 +253,7 @@
           <div class="participant-list">
             {#each info.participants as p (p.jid)}
               <div class="participant-row">
-                <Avatar jid={p.jid} label={p.name} size={34} />
+                <Avatar jid={p.jid} label={p.name} size={34} onPreview={onPreviewAvatar} />
                 <div class="p-meta">
                   <div class="p-name">{p.name}</div>
                   {#if p.phone && p.phone !== p.name}
@@ -157,6 +336,14 @@
     border-bottom: 1px solid var(--border-subtle);
   }
 
+  .hero-name-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    max-width: 100%;
+  }
+
   .hero-name {
     font-size: 15px;
     font-weight: 600;
@@ -167,6 +354,95 @@
   .hero-sub {
     font-size: 12px;
     color: var(--text-secondary);
+  }
+
+  .photo-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .edit-link {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--accent);
+    padding: 2px 6px;
+    border-radius: 4px;
+    flex-shrink: 0;
+  }
+
+  .edit-link:hover {
+    background: var(--bg-hover);
+  }
+
+  .inline-form {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .edit-input,
+  .edit-textarea {
+    width: 100%;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-app);
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 13px;
+    outline: none;
+    resize: vertical;
+  }
+
+  .edit-input:focus,
+  .edit-textarea:focus {
+    border-color: var(--accent);
+  }
+
+  .inline-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .mini-btn {
+    padding: 4px 10px;
+    border-radius: var(--radius-sm);
+    font-size: 11.5px;
+    font-weight: 600;
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  .mini-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+
+  .mini-btn.accent {
+    background: var(--accent);
+    color: #111b21;
+  }
+
+  .mini-btn.muted {
+    background: transparent;
+    color: var(--text-secondary);
+  }
+
+  .mini-btn:disabled {
+    opacity: 0.5;
+  }
+
+  .topic.empty {
+    color: var(--text-muted);
+    font-style: italic;
   }
 
   .section {

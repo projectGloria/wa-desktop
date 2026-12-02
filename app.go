@@ -276,7 +276,12 @@ func (a *App) GetChats(beforeTS int64, beforeID string, limit int) ([]store.Chat
 	if err != nil {
 		return nil, err
 	}
-	return st.ListChats(a.ctx, beforeTS, beforeID, limit)
+	chats, err := st.ListChats(a.ctx, beforeTS, beforeID, limit)
+	if err != nil {
+		return nil, err
+	}
+	a.resolveChatPreviews(chats)
+	return chats, nil
 }
 
 // GetChat returns a single chat by ID from the local SQLite cache.
@@ -285,7 +290,22 @@ func (a *App) GetChat(chatID string) (*store.Chat, error) {
 	if err != nil {
 		return nil, err
 	}
-	return st.GetChat(a.ctx, chatID)
+	ch, err := st.GetChat(a.ctx, chatID)
+	if err != nil || ch == nil {
+		return ch, err
+	}
+	a.mu.Lock()
+	mgr := a.waMgr
+	a.mu.Unlock()
+	if mgr != nil {
+		if ch.LastMessagePreview != "" {
+			ch.LastMessagePreview = mgr.ResolveMentionText(a.ctx, ch.LastMessagePreview)
+		}
+		if !ch.IsGroup {
+			ch.Phone = mgr.ResolvePhoneNumber(a.ctx, ch.ID)
+		}
+	}
+	return ch, nil
 }
 
 // SearchChats searches cached chats by display name, contact name, or JID.
@@ -294,7 +314,29 @@ func (a *App) SearchChats(query string, limit int) ([]store.Chat, error) {
 	if err != nil {
 		return nil, err
 	}
-	return st.SearchChats(a.ctx, query, limit)
+	chats, err := st.SearchChats(a.ctx, query, limit)
+	if err != nil {
+		return nil, err
+	}
+	a.resolveChatPreviews(chats)
+	return chats, nil
+}
+
+func (a *App) resolveChatPreviews(chats []store.Chat) {
+	a.mu.Lock()
+	mgr := a.waMgr
+	a.mu.Unlock()
+	if mgr == nil {
+		return
+	}
+	for i := range chats {
+		if chats[i].LastMessagePreview != "" {
+			chats[i].LastMessagePreview = mgr.ResolveMentionText(a.ctx, chats[i].LastMessagePreview)
+		}
+		if !chats[i].IsGroup {
+			chats[i].Phone = mgr.ResolvePhoneNumber(a.ctx, chats[i].ID)
+		}
+	}
 }
 
 // GetMessages returns a cursor-paginated page of messages for a chat from the local SQLite cache.
@@ -303,7 +345,17 @@ func (a *App) GetMessages(chatID string, beforeTS int64, beforeID string, limit 
 	if err != nil {
 		return nil, err
 	}
-	return st.ListMessages(a.ctx, chatID, beforeTS, beforeID, limit)
+	msgs, err := st.ListMessages(a.ctx, chatID, beforeTS, beforeID, limit)
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	mgr := a.waMgr
+	a.mu.Unlock()
+	if mgr != nil {
+		mgr.ResolveMentions(a.ctx, msgs)
+	}
+	return msgs, nil
 }
 
 // GetContact returns a cached contact record by JID.

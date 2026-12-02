@@ -85,3 +85,69 @@ func TestPolishFTSReactionsDeleteAndChatActions(t *testing.T) {
 		t.Fatalf("unexpected chat state after pin/mute/archive: %+v", ch)
 	}
 }
+
+func TestHiddenChatsAndLocalOverrides(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "cache.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	chatID := "5551234@s.whatsapp.net"
+	if err := st.UpdatePushName(ctx, chatID, "Alice"); err != nil {
+		t.Fatalf("UpdatePushName: %v", err)
+	}
+	m1 := Message{ID: "m1", ChatID: chatID, SenderJID: chatID, Timestamp: 100, Type: "text", Body: "Hey"}
+	if err := st.UpsertMessage(ctx, m1, nil, false, m1.Body); err != nil {
+		t.Fatalf("UpsertMessage: %v", err)
+	}
+
+	// Hide chat: excluded from ListChats, still found by SearchChats.
+	if err := st.SetChatHidden(ctx, chatID, true); err != nil {
+		t.Fatalf("SetChatHidden: %v", err)
+	}
+	visible, err := st.ListChats(ctx, 0, "", 50)
+	if err != nil || len(visible) != 0 {
+		t.Fatalf("hidden chat should not appear in ListChats: err=%v chats=%+v", err, visible)
+	}
+	found, err := st.SearchChats(ctx, "Alice", 20)
+	if err != nil || len(found) != 1 || !found[0].Hidden {
+		t.Fatalf("hidden chat should appear in SearchChats: err=%v found=%+v", err, found)
+	}
+
+	// New incoming message automatically unhides the chat.
+	m2 := Message{ID: "m2", ChatID: chatID, SenderJID: chatID, Timestamp: 200, Type: "text", Body: "New msg"}
+	if err := st.UpsertMessage(ctx, m2, nil, false, m2.Body); err != nil {
+		t.Fatalf("UpsertMessage m2: %v", err)
+	}
+	visible, err = st.ListChats(ctx, 0, "", 50)
+	if err != nil || len(visible) != 1 || visible[0].Hidden {
+		t.Fatalf("new message should unhide chat: err=%v chats=%+v", err, visible)
+	}
+
+	// Local custom name & avatar overrides.
+	if err := st.SetLocalCustomName(ctx, chatID, "Best Friend"); err != nil {
+		t.Fatalf("SetLocalCustomName: %v", err)
+	}
+	if err := st.SetLocalAvatarPath(ctx, chatID, "/tmp/custom.png"); err != nil {
+		t.Fatalf("SetLocalAvatarPath: %v", err)
+	}
+	ch, err := st.GetChat(ctx, chatID)
+	if err != nil || ch == nil || ch.Name != "Best Friend" || ch.CustomName != "Best Friend" || !ch.HasCustomAvatar {
+		t.Fatalf("expected custom name & avatar on chat, got: %+v (err=%v)", ch, err)
+	}
+	msgs, err := st.ListMessages(ctx, chatID, 0, "", 10)
+	if err != nil || len(msgs) != 2 || msgs[0].SenderName != "Best Friend" {
+		t.Fatalf("expected custom sender name in ListMessages, got: %+v (err=%v)", msgs, err)
+	}
+
+	// Clearing custom name reverts to WhatsApp push name.
+	if err := st.SetLocalCustomName(ctx, chatID, ""); err != nil {
+		t.Fatalf("clear SetLocalCustomName: %v", err)
+	}
+	ch, _ = st.GetChat(ctx, chatID)
+	if ch.Name != "Alice" || ch.CustomName != "" || !ch.HasCustomAvatar {
+		t.Fatalf("expected reverted name with avatar still set, got: %+v", ch)
+	}
+}

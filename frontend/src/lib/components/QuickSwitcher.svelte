@@ -4,11 +4,10 @@
   import { searchChats } from '../api/wa'
   import { chatsStore } from '../stores/chats.svelte'
   import {
-    avatarInitials,
     displayChatName,
     formatChatTimestamp,
-    senderColor,
   } from '../utils/format'
+  import Avatar from './Avatar.svelte'
 
   interface Props {
     open: boolean
@@ -117,11 +116,14 @@
               onmouseenter={() => (selectedIndex = i)}
               onclick={() => pick(chat)}
             >
-              <span class="avatar" style:background-color={senderColor(chat.id)}>
-                {avatarInitials(label)}
-              </span>
+              <Avatar jid={chat.id} {label} size={32} />
               <span class="meta">
-                <span class="name">{label}</span>
+                <span class="name-line">
+                  <span class="name">{label}</span>
+                  {#if chat.hidden}
+                    <span class="hidden-pill">Hidden</span>
+                  {/if}
+                </span>
                 {#if chat.lastMessagePreview}
                   <span class="preview">{chat.lastMessagePreview}</span>
                 {/if}
@@ -195,24 +197,18 @@
     background-color: var(--bg-hover);
   }
 
-  .avatar {
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: #111b21;
-    font-size: 12px;
-    font-weight: 700;
-  }
-
   .meta {
     flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
+  }
+
+  .name-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
   }
 
   .name {
@@ -222,6 +218,17 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .hidden-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    color: var(--text-muted);
+    flex-shrink: 0;
   }
 
   .preview {

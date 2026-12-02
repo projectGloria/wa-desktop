@@ -5,6 +5,7 @@
   import { connection } from '../stores/connection.svelte'
   import { displayChatName, formatChatTimestamp } from '../utils/format'
   import Avatar from './Avatar.svelte'
+  import CustomizeChatModal from './CustomizeChatModal.svelte'
 
   interface Props {
     onOpenQuickSwitch: () => void
@@ -22,6 +23,7 @@
   let confirmLogout = $state(false)
   let showArchived = $state(false)
   let contextMenu = $state<{ chat: store.Chat; x: number; y: number } | null>(null)
+  let customizeChat = $state<store.Chat | null>(null)
 
   let archivedCount = $derived(chatsStore.chats.filter((c) => c.archived).length)
   let filteredChats = $derived(
@@ -53,8 +55,8 @@
   function openContextMenu(e: MouseEvent, chat: store.Chat): void {
     e.preventDefault()
     e.stopPropagation()
-    const maxX = Math.max(8, window.innerWidth - 200)
-    const maxY = Math.max(8, window.innerHeight - 210)
+    const maxX = Math.max(8, window.innerWidth - 210)
+    const maxY = Math.max(8, window.innerHeight - 280)
     contextMenu = {
       chat,
       x: Math.min(e.clientX, maxX),
@@ -348,8 +350,33 @@
     >
       {c.archived ? 'Unarchive chat' : 'Archive chat'}
     </button>
+    <div class="ctx-sep"></div>
+    <button
+      type="button"
+      role="menuitem"
+      onclick={(e) => {
+        e.stopPropagation()
+        const target = contextMenu?.chat ?? null
+        contextMenu = null
+        customizeChat = target
+      }}
+    >
+      Customize appearance…
+    </button>
+    <button
+      type="button"
+      role="menuitem"
+      onclick={(e) => {
+        e.stopPropagation()
+        runContextAction((chat) => chatsStore.hideChat(chat))
+      }}
+    >
+      Hide from sidebar
+    </button>
   </div>
 {/if}
+
+<CustomizeChatModal chat={customizeChat} onClose={() => (customizeChat = null)} />
 
 <style>
   .sidebar {
@@ -454,6 +481,12 @@
 
   .chat-ctx-menu button:hover {
     background: var(--bg-hover);
+  }
+
+  .ctx-sep {
+    height: 1px;
+    background: var(--border-subtle);
+    margin: 4px 6px;
   }
 
   .search-trigger:hover {

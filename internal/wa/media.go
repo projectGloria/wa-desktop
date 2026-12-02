@@ -102,6 +102,15 @@ func buildDownloadable(msgType string, rec store.MediaRecord) (whatsmeow.Downloa
 
 // GetProfilePictureURL fetches the preview profile picture URL for a contact or group JID.
 func (m *Manager) GetProfilePictureURL(ctx context.Context, jid string) (string, error) {
+	return m.getProfilePictureURL(ctx, jid, true)
+}
+
+// GetFullProfilePictureURL fetches the full-resolution profile picture URL for a contact or group JID.
+func (m *Manager) GetFullProfilePictureURL(ctx context.Context, jid string) (string, error) {
+	return m.getProfilePictureURL(ctx, jid, false)
+}
+
+func (m *Manager) getProfilePictureURL(ctx context.Context, jid string, preview bool) (string, error) {
 	m.mu.Lock()
 	cli := m.client
 	m.mu.Unlock()
@@ -114,7 +123,7 @@ func (m *Manager) GetProfilePictureURL(ctx context.Context, jid string) (string,
 		return "", fmt.Errorf("invalid jid: %w", err)
 	}
 	info, err := cli.GetProfilePictureInfo(ctx, parsed, &whatsmeow.GetProfilePictureParams{
-		Preview: true,
+		Preview: preview,
 	})
 	if err != nil {
 		if errors.Is(err, whatsmeow.ErrProfilePictureNotSet) || errors.Is(err, whatsmeow.ErrProfilePictureUnauthorized) {

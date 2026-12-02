@@ -79,10 +79,20 @@ export function formatJidLabel(jid: string): string {
   if (!jid) return ''
   const at = jid.indexOf('@')
   const user = at >= 0 ? jid.slice(0, at) : jid
-  if (/^\d+$/.test(user)) {
+  const server = at >= 0 ? jid.slice(at + 1) : ''
+  if (/^\d+$/.test(user) && (server === '' || server === 's.whatsapp.net')) {
     return `+${user}`
   }
   return user
+}
+
+export function formatChatSubtitle(chat: { id: string; isGroup: boolean; phone?: string }): string {
+  if (chat.isGroup) return 'Group chat'
+  if (chat.phone) return chat.phone
+  if (chat.id.endsWith('@s.whatsapp.net')) {
+    return formatJidLabel(chat.id)
+  }
+  return ''
 }
 
 export function displayChatName(name: string, id: string): string {

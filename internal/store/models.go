@@ -12,6 +12,10 @@ type Chat struct {
 	Archived           bool   `json:"archived"`
 	Pinned             int    `json:"pinned"`
 	MuteUntil          int64  `json:"muteUntil"`
+	Hidden             bool   `json:"hidden"`
+	CustomName         string `json:"customName,omitempty"`
+	HasCustomAvatar    bool   `json:"hasCustomAvatar,omitempty"`
+	Phone              string `json:"phone,omitempty"`
 }
 
 // MessageMedia is the lightweight media summary attached to a Message for UI rendering.
@@ -45,8 +49,18 @@ type Message struct {
 	Status         string        `json:"status,omitempty"`
 	Edited         bool          `json:"edited,omitempty"`
 	Deleted        bool          `json:"deleted,omitempty"`
-	Media          *MessageMedia `json:"media,omitempty"`
-	Reactions      []Reaction    `json:"reactions,omitempty"`
+	Media          *MessageMedia     `json:"media,omitempty"`
+	Reactions      []Reaction        `json:"reactions,omitempty"`
+	Mentions       map[string]string `json:"mentions,omitempty"`
+}
+
+// LocalOverride stores UI-only local display name and avatar overrides for a JID.
+type LocalOverride struct {
+	JID        string `json:"jid"`
+	CustomName string `json:"customName"`
+	AvatarPath string `json:"-"`
+	HasAvatar  bool   `json:"hasAvatar"`
+	UpdatedAt  int64  `json:"updatedAt"`
 }
 
 // Reaction represents an emoji reaction on a message by a single sender.

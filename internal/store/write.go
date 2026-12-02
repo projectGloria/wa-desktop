@@ -31,18 +31,19 @@ func (s *Store) UpsertMessage(ctx context.Context, msg Message, media *MediaReco
 	}
 
 	const chatSQL = `
-INSERT INTO chats (id, is_group, unread_count, last_message_id, last_message_preview, last_message_ts)
-VALUES (?, ?, ?, ?, ?, ?)
+INSERT INTO chats (id, is_group, unread_count, last_message_id, last_message_preview, last_message_ts, hidden)
+VALUES (?, ?, ?, ?, ?, ?, 0)
 ON CONFLICT(id) DO UPDATE SET
 	is_group = CASE WHEN excluded.is_group = 1 THEN 1 ELSE chats.is_group END,
 	unread_count = chats.unread_count + ?,
 	last_message_id = CASE WHEN excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_id ELSE chats.last_message_id END,
 	last_message_preview = CASE WHEN excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_preview ELSE chats.last_message_preview END,
-	last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts);
+	last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts),
+	hidden = CASE WHEN ? = 1 THEN 0 ELSE chats.hidden END;
 `
 	if _, err := tx.ExecContext(
 		ctx, chatSQL,
-		msg.ChatID, boolToInt(isGroup), unreadInc, msg.ID, preview, msg.Timestamp, unreadInc,
+		msg.ChatID, boolToInt(isGroup), unreadInc, msg.ID, preview, msg.Timestamp, unreadInc, boolToInt(inserted),
 	); err != nil {
 		return fmt.Errorf("upsert chat for message: %w", err)
 	}

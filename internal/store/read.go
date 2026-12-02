@@ -22,7 +22,7 @@ func (s *Store) ListChats(ctx context.Context, beforeTS int64, beforeID string, 
 		rows, err = s.db.QueryContext(ctx, `
 SELECT
 	c.id,
-	COALESCE(NULLIF(c.name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), c.id) AS display_name,
+	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(c.name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), c.id) AS display_name,
 	c.is_group,
 	c.unread_count,
 	c.last_message_id,
@@ -30,9 +30,14 @@ SELECT
 	c.last_message_ts,
 	c.archived,
 	c.pinned,
-	c.mute_until
+	c.mute_until,
+	c.hidden,
+	COALESCE(lo.custom_name, ''),
+	CASE WHEN COALESCE(lo.avatar_path, '') != '' THEN 1 ELSE 0 END
 FROM chats c
 LEFT JOIN contacts ct ON ct.jid = c.id
+LEFT JOIN local_overrides lo ON lo.jid = c.id
+WHERE c.hidden = 0
 ORDER BY c.pinned DESC, c.last_message_ts DESC, c.id DESC
 LIMIT ?;
 `, limit)
@@ -40,7 +45,7 @@ LIMIT ?;
 		rows, err = s.db.QueryContext(ctx, `
 SELECT
 	c.id,
-	COALESCE(NULLIF(c.name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), c.id) AS display_name,
+	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(c.name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), c.id) AS display_name,
 	c.is_group,
 	c.unread_count,
 	c.last_message_id,
@@ -48,10 +53,15 @@ SELECT
 	c.last_message_ts,
 	c.archived,
 	c.pinned,
-	c.mute_until
+	c.mute_until,
+	c.hidden,
+	COALESCE(lo.custom_name, ''),
+	CASE WHEN COALESCE(lo.avatar_path, '') != '' THEN 1 ELSE 0 END
 FROM chats c
 LEFT JOIN contacts ct ON ct.jid = c.id
-WHERE (c.last_message_ts < ?) OR (c.last_message_ts = ? AND c.id < ?)
+LEFT JOIN local_overrides lo ON lo.jid = c.id
+WHERE c.hidden = 0
+  AND ((c.last_message_ts < ?) OR (c.last_message_ts = ? AND c.id < ?))
 ORDER BY c.pinned DESC, c.last_message_ts DESC, c.id DESC
 LIMIT ?;
 `, beforeTS, beforeTS, beforeID, limit)
@@ -63,23 +73,36 @@ LIMIT ?;
 
 	chats := make([]Chat, 0, limit)
 	for rows.Next() {
-		var (
-			ch       Chat
-			isGroup  int
-			archived int
-		)
-		if err := rows.Scan(
-			&ch.ID, &ch.Name, &isGroup, &ch.UnreadCount,
-			&ch.LastMessageID, &ch.LastMessagePreview, &ch.LastMessageTS,
-			&archived, &ch.Pinned, &ch.MuteUntil,
-		); err != nil {
+		ch, err := scanChatRow(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan chat: %w", err)
 		}
-		ch.IsGroup = isGroup != 0
-		ch.Archived = archived != 0
 		chats = append(chats, ch)
 	}
 	return chats, rows.Err()
+}
+
+func scanChatRow(sc rowScanner) (Chat, error) {
+	var (
+		ch        Chat
+		isGroup   int
+		archived  int
+		hidden    int
+		hasAvatar int
+	)
+	if err := sc.Scan(
+		&ch.ID, &ch.Name, &isGroup, &ch.UnreadCount,
+		&ch.LastMessageID, &ch.LastMessagePreview, &ch.LastMessageTS,
+		&archived, &ch.Pinned, &ch.MuteUntil,
+		&hidden, &ch.CustomName, &hasAvatar,
+	); err != nil {
+		return Chat{}, err
+	}
+	ch.IsGroup = isGroup != 0
+	ch.Archived = archived != 0
+	ch.Hidden = hidden != 0
+	ch.HasCustomAvatar = hasAvatar != 0
+	return ch, nil
 }
 
 // ListMessages returns messages for a chat using cursor pagination (beforeTS, beforeID),
@@ -99,7 +122,7 @@ func (s *Store) ListMessages(ctx context.Context, chatID string, beforeTS int64,
 		rows, err = s.db.QueryContext(ctx, `
 SELECT
 	m.id, m.chat_id, m.sender_jid,
-	COALESCE(NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
+	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
 	m.from_me, m.timestamp, m.msg_type, m.body,
 	m.reply_to_id, m.reply_to_sender, m.reply_to_preview,
 	m.status, m.edited, m.deleted,
@@ -107,6 +130,7 @@ SELECT
 	md.width, md.height, md.is_ptt, md.is_animated, md.thumb_path
 FROM messages m
 LEFT JOIN contacts ct ON ct.jid = m.sender_jid
+LEFT JOIN local_overrides lo ON lo.jid = m.sender_jid
 LEFT JOIN media md ON md.chat_id = m.chat_id AND md.message_id = m.id
 WHERE m.chat_id = ?
 ORDER BY m.timestamp DESC, m.id DESC
@@ -116,7 +140,7 @@ LIMIT ?;
 		rows, err = s.db.QueryContext(ctx, `
 SELECT
 	m.id, m.chat_id, m.sender_jid,
-	COALESCE(NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
+	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
 	m.from_me, m.timestamp, m.msg_type, m.body,
 	m.reply_to_id, m.reply_to_sender, m.reply_to_preview,
 	m.status, m.edited, m.deleted,
@@ -124,6 +148,7 @@ SELECT
 	md.width, md.height, md.is_ptt, md.is_animated, md.thumb_path
 FROM messages m
 LEFT JOIN contacts ct ON ct.jid = m.sender_jid
+LEFT JOIN local_overrides lo ON lo.jid = m.sender_jid
 LEFT JOIN media md ON md.chat_id = m.chat_id AND md.message_id = m.id
 WHERE m.chat_id = ?
   AND ((m.timestamp < ?) OR (m.timestamp = ? AND m.id < ?))
@@ -163,7 +188,7 @@ func (s *Store) GetMessage(ctx context.Context, chatID, msgID string) (*Message,
 	row := s.db.QueryRowContext(ctx, `
 SELECT
 	m.id, m.chat_id, m.sender_jid,
-	COALESCE(NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
+	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
 	m.from_me, m.timestamp, m.msg_type, m.body,
 	m.reply_to_id, m.reply_to_sender, m.reply_to_preview,
 	m.status, m.edited, m.deleted,
@@ -171,6 +196,7 @@ SELECT
 	md.width, md.height, md.is_ptt, md.is_animated, md.thumb_path
 FROM messages m
 LEFT JOIN contacts ct ON ct.jid = m.sender_jid
+LEFT JOIN local_overrides lo ON lo.jid = m.sender_jid
 LEFT JOIN media md ON md.chat_id = m.chat_id AND md.message_id = m.id
 WHERE m.chat_id = ? AND m.id = ?;
 `, chatID, msgID)
@@ -289,15 +315,10 @@ FROM contacts WHERE jid = ?;
 
 // GetChat returns a single chat by ID, or nil if not found.
 func (s *Store) GetChat(ctx context.Context, chatID string) (*Chat, error) {
-	var (
-		ch       Chat
-		isGroup  int
-		archived int
-	)
-	err := s.db.QueryRowContext(ctx, `
+	row := s.db.QueryRowContext(ctx, `
 SELECT
 	c.id,
-	COALESCE(NULLIF(c.name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), c.id) AS display_name,
+	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(c.name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), c.id) AS display_name,
 	c.is_group,
 	c.unread_count,
 	c.last_message_id,
@@ -305,39 +326,39 @@ SELECT
 	c.last_message_ts,
 	c.archived,
 	c.pinned,
-	c.mute_until
+	c.mute_until,
+	c.hidden,
+	COALESCE(lo.custom_name, ''),
+	CASE WHEN COALESCE(lo.avatar_path, '') != '' THEN 1 ELSE 0 END
 FROM chats c
 LEFT JOIN contacts ct ON ct.jid = c.id
+LEFT JOIN local_overrides lo ON lo.jid = c.id
 WHERE c.id = ?;
-`, chatID).Scan(
-		&ch.ID, &ch.Name, &isGroup, &ch.UnreadCount,
-		&ch.LastMessageID, &ch.LastMessagePreview, &ch.LastMessageTS,
-		&archived, &ch.Pinned, &ch.MuteUntil,
-	)
+`, chatID)
+	ch, err := scanChatRow(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get chat: %w", err)
 	}
-	ch.IsGroup = isGroup != 0
-	ch.Archived = archived != 0
 	return &ch, nil
 }
 
-// SearchChats finds cached chats whose name, contact name, or ID matches query.
+// SearchChats finds cached chats (including hidden chats) whose custom name, name, contact name, or ID matches query.
 func (s *Store) SearchChats(ctx context.Context, query string, limit int) ([]Chat, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
 	if query == "" {
-		return s.ListChats(ctx, 0, "", limit)
-	}
-	pattern := "%" + query + "%"
-	rows, err := s.db.QueryContext(ctx, `
+		rows, err = s.db.QueryContext(ctx, `
 SELECT
 	c.id,
-	COALESCE(NULLIF(c.name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), c.id) AS display_name,
+	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(c.name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), c.id) AS display_name,
 	c.is_group,
 	c.unread_count,
 	c.last_message_id,
@@ -345,16 +366,45 @@ SELECT
 	c.last_message_ts,
 	c.archived,
 	c.pinned,
-	c.mute_until
+	c.mute_until,
+	c.hidden,
+	COALESCE(lo.custom_name, ''),
+	CASE WHEN COALESCE(lo.avatar_path, '') != '' THEN 1 ELSE 0 END
 FROM chats c
 LEFT JOIN contacts ct ON ct.jid = c.id
-WHERE c.name LIKE ? COLLATE NOCASE
+LEFT JOIN local_overrides lo ON lo.jid = c.id
+ORDER BY c.hidden ASC, c.pinned DESC, c.last_message_ts DESC, c.id DESC
+LIMIT ?;
+`, limit)
+	} else {
+		pattern := "%" + query + "%"
+		rows, err = s.db.QueryContext(ctx, `
+SELECT
+	c.id,
+	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(c.name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), c.id) AS display_name,
+	c.is_group,
+	c.unread_count,
+	c.last_message_id,
+	c.last_message_preview,
+	c.last_message_ts,
+	c.archived,
+	c.pinned,
+	c.mute_until,
+	c.hidden,
+	COALESCE(lo.custom_name, ''),
+	CASE WHEN COALESCE(lo.avatar_path, '') != '' THEN 1 ELSE 0 END
+FROM chats c
+LEFT JOIN contacts ct ON ct.jid = c.id
+LEFT JOIN local_overrides lo ON lo.jid = c.id
+WHERE lo.custom_name LIKE ? COLLATE NOCASE
+   OR c.name LIKE ? COLLATE NOCASE
    OR ct.full_name LIKE ? COLLATE NOCASE
    OR ct.push_name LIKE ? COLLATE NOCASE
    OR c.id LIKE ? COLLATE NOCASE
-ORDER BY c.pinned DESC, c.last_message_ts DESC, c.id DESC
+ORDER BY c.hidden ASC, c.pinned DESC, c.last_message_ts DESC, c.id DESC
 LIMIT ?;
-`, pattern, pattern, pattern, pattern, limit)
+`, pattern, pattern, pattern, pattern, pattern, limit)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("search chats: %w", err)
 	}
@@ -362,20 +412,10 @@ LIMIT ?;
 
 	chats := make([]Chat, 0, limit)
 	for rows.Next() {
-		var (
-			ch       Chat
-			isGroup  int
-			archived int
-		)
-		if err := rows.Scan(
-			&ch.ID, &ch.Name, &isGroup, &ch.UnreadCount,
-			&ch.LastMessageID, &ch.LastMessagePreview, &ch.LastMessageTS,
-			&archived, &ch.Pinned, &ch.MuteUntil,
-		); err != nil {
+		ch, err := scanChatRow(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan searched chat: %w", err)
 		}
-		ch.IsGroup = isGroup != 0
-		ch.Archived = archived != 0
 		chats = append(chats, ch)
 	}
 	return chats, rows.Err()

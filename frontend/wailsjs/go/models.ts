@@ -55,6 +55,10 @@ export namespace store {
 	    archived: boolean;
 	    pinned: number;
 	    muteUntil: number;
+	    hidden: boolean;
+	    customName?: string;
+	    hasCustomAvatar?: boolean;
+	    phone?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new Chat(source);
@@ -72,6 +76,10 @@ export namespace store {
 	        this.archived = source["archived"];
 	        this.pinned = source["pinned"];
 	        this.muteUntil = source["muteUntil"];
+	        this.hidden = source["hidden"];
+	        this.customName = source["customName"];
+	        this.hasCustomAvatar = source["hasCustomAvatar"];
+	        this.phone = source["phone"];
 	    }
 	}
 	export class Contact {
@@ -159,6 +167,7 @@ export namespace store {
 	    deleted?: boolean;
 	    media?: MessageMedia;
 	    reactions?: Reaction[];
+	    mentions?: Record<string, string>;
 	
 	    static createFrom(source: any = {}) {
 	        return new Message(source);
@@ -182,6 +191,7 @@ export namespace store {
 	        this.deleted = source["deleted"];
 	        this.media = this.convertValues(source["media"], MessageMedia);
 	        this.reactions = this.convertValues(source["reactions"], Reaction);
+	        this.mentions = source["mentions"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -276,6 +286,9 @@ export namespace wa {
 	    createdAt: number;
 	    participantCount: number;
 	    participants: GroupParticipantInfo[];
+	    isLocked: boolean;
+	    selfIsAdmin: boolean;
+	    canEditInfo: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new GroupInfo(source);
@@ -289,6 +302,9 @@ export namespace wa {
 	        this.createdAt = source["createdAt"];
 	        this.participantCount = source["participantCount"];
 	        this.participants = this.convertValues(source["participants"], GroupParticipantInfo);
+	        this.isLocked = source["isLocked"];
+	        this.selfIsAdmin = source["selfIsAdmin"];
+	        this.canEditInfo = source["canEditInfo"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

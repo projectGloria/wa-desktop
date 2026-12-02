@@ -38,6 +38,14 @@
   function triggerOpen(): void {
     void chatsStore.openMedia(message.chatId, message.id)
   }
+
+  let photoDimensions = $derived.by(() => {
+    const w = media?.width ?? 0
+    const h = media?.height ?? 0
+    if (w <= 0 || h <= 0) return null
+    const scale = Math.min(1, 300 / w, 320 / h)
+    return { width: Math.round(w * scale), height: Math.round(h * scale) }
+  })
 </script>
 
 {#if message.type === 'sticker'}
@@ -68,6 +76,9 @@
           class="photo-img"
           src={fileUrl}
           alt={message.body || 'Photo'}
+          width={photoDimensions?.width}
+          height={photoDimensions?.height}
+          style:aspect-ratio={photoDimensions ? `${photoDimensions.width} / ${photoDimensions.height}` : undefined}
           loading="lazy"
           decoding="async"
           onload={() => onMediaLoaded?.()}

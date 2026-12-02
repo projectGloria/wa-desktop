@@ -10,6 +10,7 @@
     isGroup: boolean
     grouped: boolean
     selfJID?: string
+    selfIDs?: string[]
     onReply?: (message: store.Message) => void
     onReact?: (message: store.Message, emoji: string) => void
     onDelete?: (message: store.Message, forEveryone: boolean) => void
@@ -22,12 +23,55 @@
     isGroup,
     grouped,
     selfJID = '',
+    selfIDs = [],
     onReply,
     onReact,
     onDelete,
     onOpenLightbox,
     onMediaLoaded,
   }: Props = $props()
+
+  type TextSegment =
+    | { kind: 'text'; text: string }
+    | { kind: 'mention'; label: string; isSelf: boolean }
+
+  const MENTION_RE = /@(\d{7,20})/g
+
+  function splitMentions(
+    raw: string,
+    mentions: Record<string, string> | undefined,
+    ownIds: string[],
+  ): TextSegment[] {
+    if (!raw || !mentions || Object.keys(mentions).length === 0) {
+      return [{ kind: 'text', text: raw }]
+    }
+    const segs: TextSegment[] = []
+    let last = 0
+    for (const match of raw.matchAll(MENTION_RE)) {
+      const idx = match.index ?? 0
+      const digits = match[1]
+      const resolved = mentions[digits]
+      if (!resolved) continue
+      if (idx > last) {
+        segs.push({ kind: 'text', text: raw.slice(last, idx) })
+      }
+      segs.push({
+        kind: 'mention',
+        label: `@${resolved}`,
+        isSelf: ownIds.includes(digits),
+      })
+      last = idx + match[0].length
+    }
+    if (last < raw.length) {
+      segs.push({ kind: 'text', text: raw.slice(last) })
+    }
+    return segs
+  }
+
+  let bodySegments = $derived(splitMentions(message.body || '', message.mentions, selfIDs))
+  let quoteSegments = $derived(
+    splitMentions(message.replyToPreview || 'Message', message.mentions, selfIDs),
+  )
 
   let reactPickerOpen = $state(false)
   let deleteMenuOpen = $state(false)
@@ -163,7 +207,15 @@
       {#if message.replyToId}
         <div class="quote" style:border-left-color={senderColor(message.replyToSender || message.replyToId)}>
           <div class="quote-author">{quoteAuthor}</div>
-          <div class="quote-preview">{message.replyToPreview || 'Message'}</div>
+          <div class="quote-preview">
+            {#each quoteSegments as seg}
+              {#if seg.kind === 'mention'}
+                <span class="mention" class:self={seg.isSelf}>{seg.label}</span>
+              {:else}
+                {seg.text}
+              {/if}
+            {/each}
+          </div>
         </div>
       {/if}
 
@@ -174,7 +226,15 @@
           <MediaContent {message} {onOpenLightbox} {onMediaLoaded} />
         {/if}
         {#if showBody}
-          <p class="body">{message.body}</p>
+          <p class="body">
+            {#each bodySegments as seg}
+              {#if seg.kind === 'mention'}
+                <span class="mention" class:self={seg.isSelf}>{seg.label}</span>
+              {:else}
+                {seg.text}
+              {/if}
+            {/each}
+          </p>
         {/if}
       {/if}
 
@@ -523,6 +583,18 @@
   .body.deleted {
     font-style: italic;
     color: var(--text-secondary);
+  }
+
+  .mention {
+    color: #53bdeb;
+    font-weight: 600;
+  }
+
+  .mention.self {
+    color: var(--accent);
+    background-color: rgba(0, 168, 132, 0.16);
+    padding: 0 4px;
+    border-radius: 4px;
   }
 
   .meta {

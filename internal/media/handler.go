@@ -93,13 +93,34 @@ func (m *Manager) handleAvatar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	path, err := m.EnsureAvatar(r.Context(), jid)
+	var (
+		path string
+		err  error
+	)
+	if r.URL.Query().Get("full") == "1" {
+		path, err = m.EnsureAvatarFull(r.Context(), jid)
+	} else {
+		path, err = m.EnsureAvatar(r.Context(), jid)
+	}
 	if err != nil || path == "" {
-		w.Header().Set("Cache-Control", "public, max-age=600")
+		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)
 		return
 	}
-	serveDiskFile(w, r, path, "image/jpeg", "public, max-age=3600")
+	contentType := "image/jpeg"
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png":
+		contentType = "image/png"
+	case ".webp":
+		contentType = "image/webp"
+	case ".gif":
+		contentType = "image/gif"
+	}
+	cacheControl := "public, max-age=300"
+	if r.URL.Query().Get("v") != "" {
+		cacheControl = "no-cache"
+	}
+	serveDiskFile(w, r, path, contentType, cacheControl)
 }
 
 func (m *Manager) handleUpload(w http.ResponseWriter, r *http.Request) {

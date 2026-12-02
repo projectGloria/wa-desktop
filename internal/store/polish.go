@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // SearchMessages performs a local SQLite FTS5 full-text search across cached messages.
@@ -26,9 +27,9 @@ func (s *Store) SearchMessages(ctx context.Context, query, chatID string, limit 
 		rows, err = s.db.QueryContext(ctx, `
 SELECT
 	m.chat_id,
-	COALESCE(NULLIF(c.name, ''), NULLIF(ctChat.full_name, ''), NULLIF(ctChat.push_name, ''), m.chat_id) AS chat_name,
+	COALESCE(NULLIF(loChat.custom_name, ''), NULLIF(c.name, ''), NULLIF(ctChat.full_name, ''), NULLIF(ctChat.push_name, ''), m.chat_id) AS chat_name,
 	m.id,
-	COALESCE(NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
+	COALESCE(NULLIF(loSender.custom_name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
 	m.body,
 	m.timestamp,
 	m.from_me
@@ -36,7 +37,9 @@ FROM messages_fts
 JOIN messages m ON m.rowid = messages_fts.rowid
 LEFT JOIN chats c ON c.id = m.chat_id
 LEFT JOIN contacts ctChat ON ctChat.jid = m.chat_id
+LEFT JOIN local_overrides loChat ON loChat.jid = m.chat_id
 LEFT JOIN contacts ct ON ct.jid = m.sender_jid
+LEFT JOIN local_overrides loSender ON loSender.jid = m.sender_jid
 WHERE messages_fts MATCH ? AND m.chat_id = ? AND m.deleted = 0
 ORDER BY m.timestamp DESC
 LIMIT ?;
@@ -45,9 +48,9 @@ LIMIT ?;
 		rows, err = s.db.QueryContext(ctx, `
 SELECT
 	m.chat_id,
-	COALESCE(NULLIF(c.name, ''), NULLIF(ctChat.full_name, ''), NULLIF(ctChat.push_name, ''), m.chat_id) AS chat_name,
+	COALESCE(NULLIF(loChat.custom_name, ''), NULLIF(c.name, ''), NULLIF(ctChat.full_name, ''), NULLIF(ctChat.push_name, ''), m.chat_id) AS chat_name,
 	m.id,
-	COALESCE(NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
+	COALESCE(NULLIF(loSender.custom_name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
 	m.body,
 	m.timestamp,
 	m.from_me
@@ -55,7 +58,9 @@ FROM messages_fts
 JOIN messages m ON m.rowid = messages_fts.rowid
 LEFT JOIN chats c ON c.id = m.chat_id
 LEFT JOIN contacts ctChat ON ctChat.jid = m.chat_id
+LEFT JOIN local_overrides loChat ON loChat.jid = m.chat_id
 LEFT JOIN contacts ct ON ct.jid = m.sender_jid
+LEFT JOIN local_overrides loSender ON loSender.jid = m.sender_jid
 WHERE messages_fts MATCH ? AND m.deleted = 0
 ORDER BY m.timestamp DESC
 LIMIT ?;
@@ -311,4 +316,102 @@ func (s *Store) SetChatMuted(ctx context.Context, chatID string, muteUntil int64
 		return fmt.Errorf("set chat muted: %w", err)
 	}
 	return nil
+}
+
+// SetChatHidden hides or unhides a chat from the local sidebar (UI-only, never synced to WhatsApp).
+func (s *Store) SetChatHidden(ctx context.Context, chatID string, hidden bool) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE chats SET hidden = ? WHERE id = ?;`, boolToInt(hidden), chatID)
+	if err != nil {
+		return fmt.Errorf("set chat hidden: %w", err)
+	}
+	return nil
+}
+
+// UpdateChatName updates the cached WhatsApp name (e.g., after renaming a group).
+func (s *Store) UpdateChatName(ctx context.Context, chatID, name string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE chats SET name = ? WHERE id = ?;`, name, chatID)
+	if err != nil {
+		return fmt.Errorf("update chat name: %w", err)
+	}
+	return nil
+}
+
+// SetLocalCustomName sets (or clears when empty) a local UI-only custom display name for jid.
+func (s *Store) SetLocalCustomName(ctx context.Context, jid, customName string) error {
+	if jid == "" {
+		return nil
+	}
+	customName = strings.TrimSpace(customName)
+	now := time.Now().Unix()
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO local_overrides (jid, custom_name, updated_at)
+VALUES (?, ?, ?)
+ON CONFLICT(jid) DO UPDATE SET
+	custom_name = excluded.custom_name,
+	updated_at = excluded.updated_at;
+`, jid, customName, now); err != nil {
+		return fmt.Errorf("set local custom name: %w", err)
+	}
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM local_overrides WHERE jid = ? AND custom_name = '' AND avatar_path = '';`, jid)
+	return nil
+}
+
+// SetLocalAvatarPath sets (or clears when empty) a local UI-only custom avatar path for jid.
+func (s *Store) SetLocalAvatarPath(ctx context.Context, jid, avatarPath string) error {
+	if jid == "" {
+		return nil
+	}
+	now := time.Now().Unix()
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO local_overrides (jid, avatar_path, updated_at)
+VALUES (?, ?, ?)
+ON CONFLICT(jid) DO UPDATE SET
+	avatar_path = excluded.avatar_path,
+	updated_at = excluded.updated_at;
+`, jid, avatarPath, now); err != nil {
+		return fmt.Errorf("set local avatar path: %w", err)
+	}
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM local_overrides WHERE jid = ? AND custom_name = '' AND avatar_path = '';`, jid)
+	return nil
+}
+
+// GetLocalOverride returns any local custom name/avatar override for jid, or nil if none exists.
+func (s *Store) GetLocalOverride(ctx context.Context, jid string) (*LocalOverride, error) {
+	if jid == "" {
+		return nil, nil
+	}
+	var lo LocalOverride
+	err := s.db.QueryRowContext(ctx, `
+SELECT jid, custom_name, avatar_path, updated_at
+FROM local_overrides WHERE jid = ?;
+`, jid).Scan(&lo.JID, &lo.CustomName, &lo.AvatarPath, &lo.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get local override: %w", err)
+	}
+	lo.HasAvatar = lo.AvatarPath != ""
+	return &lo, nil
+}
+
+// ResolveDisplayName returns the best display name for a JID (local override -> full_name -> push_name -> chat name).
+func (s *Store) ResolveDisplayName(ctx context.Context, jid string) (string, error) {
+	if jid == "" {
+		return "", nil
+	}
+	var name string
+	err := s.db.QueryRowContext(ctx, `
+SELECT COALESCE(
+	(SELECT NULLIF(custom_name, '') FROM local_overrides WHERE jid = ?),
+	(SELECT NULLIF(full_name, '') FROM contacts WHERE jid = ?),
+	(SELECT NULLIF(push_name, '') FROM contacts WHERE jid = ?),
+	(SELECT NULLIF(name, '') FROM chats WHERE id = ?),
+	''
+);
+`, jid, jid, jid, jid).Scan(&name)
+	if err != nil {
+		return "", fmt.Errorf("resolve display name: %w", err)
+	}
+	return name, nil
 }

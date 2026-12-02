@@ -5,6 +5,8 @@ import {store} from '../models';
 import {wa} from '../models';
 import {main} from '../models';
 
+export function ClearCustomAvatar(arg1:string):Promise<void>;
+
 export function ClearMediaCache():Promise<media.CacheStats>;
 
 export function DeleteMessage(arg1:string,arg2:string,arg3:boolean):Promise<void>;
@@ -29,6 +31,8 @@ export function GetMediaCacheStats():Promise<media.CacheStats>;
 
 export function GetMessages(arg1:string,arg2:number,arg3:string,arg4:number):Promise<Array<store.Message>>;
 
+export function GetSelfIDs():Promise<Array<string>>;
+
 export function GetSelfJID():Promise<string>;
 
 export function GetSettings():Promise<main.AppSettings>;
@@ -45,9 +49,15 @@ export function OpenMediaFile(arg1:string,arg2:string):Promise<void>;
 
 export function PickAndSendFile(arg1:string,arg2:string,arg3:string):Promise<store.Message>;
 
+export function PickAndSetGroupPhoto(arg1:string):Promise<boolean>;
+
+export function PickCustomAvatar(arg1:string):Promise<boolean>;
+
 export function QuitApp():Promise<void>;
 
 export function Reconnect():Promise<void>;
+
+export function RemoveGroupPhoto(arg1:string):Promise<void>;
 
 export function RequestNewQR():Promise<void>;
 
@@ -69,14 +79,22 @@ export function SetActiveChat(arg1:string):Promise<void>;
 
 export function SetChatArchive(arg1:string,arg2:boolean):Promise<void>;
 
+export function SetChatHidden(arg1:string,arg2:boolean):Promise<void>;
+
 export function SetChatMute(arg1:string,arg2:boolean,arg3:number):Promise<void>;
 
 export function SetChatPin(arg1:string,arg2:boolean):Promise<void>;
+
+export function SetCustomName(arg1:string,arg2:string):Promise<void>;
 
 export function SetWindowFocus(arg1:boolean):Promise<void>;
 
 export function ShowWindow():Promise<void>;
 
 export function ToggleWindow():Promise<void>;
+
+export function UpdateGroupName(arg1:string,arg2:string):Promise<void>;
+
+export function UpdateGroupTopic(arg1:string,arg2:string):Promise<void>;
 
 export function UpdateSettings(arg1:main.AppSettings):Promise<main.AppSettings>;

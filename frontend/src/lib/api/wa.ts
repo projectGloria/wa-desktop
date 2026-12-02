@@ -1,5 +1,6 @@
 import { EventsOff, EventsOn } from '../../../wailsjs/runtime/runtime'
 import {
+  ClearCustomAvatar,
   ClearMediaCache,
   DeleteMessage,
   DownloadMedia,
@@ -12,13 +13,17 @@ import {
   GetGroupInfo,
   GetMediaCacheStats,
   GetMessages,
+  GetSelfIDs,
   GetSelfJID,
   GetSettings,
   Logout,
   MarkChatRead,
   OpenMediaFile,
   PickAndSendFile,
+  PickAndSetGroupPhoto,
+  PickCustomAvatar,
   Reconnect,
+  RemoveGroupPhoto,
   RequestNewQR,
   SearchChats,
   SearchMessages,
@@ -28,8 +33,12 @@ import {
   SendTyping,
   SetActiveChat,
   SetChatArchive,
+  SetChatHidden,
   SetChatMute,
   SetChatPin,
+  SetCustomName,
+  UpdateGroupName,
+  UpdateGroupTopic,
   UpdateSettings,
 } from '../../../wailsjs/go/main/App'
 import type { main, media, store, wa } from '../../../wailsjs/go/models'
@@ -282,8 +291,10 @@ export function mediaThumbUrl(chatId: string, messageId: string): string {
   return `/media/thumb?${q.toString()}`
 }
 
-export function avatarUrl(jid: string): string {
+export function avatarUrl(jid: string, version = 0, full = false): string {
   const q = new URLSearchParams({ jid })
+  if (version > 0) q.set('v', String(version))
+  if (full) q.set('full', '1')
   return `/media/avatar?${q.toString()}`
 }
 
@@ -425,4 +436,40 @@ export function updateSettings(settings: main.AppSettings): Promise<main.AppSett
 
 export function clearMediaCache(): Promise<media.CacheStats> {
   return ClearMediaCache()
+}
+
+export function getSelfIDs(): Promise<string[]> {
+  return GetSelfIDs()
+}
+
+export function setChatHidden(chatId: string, hidden: boolean): Promise<void> {
+  return SetChatHidden(chatId, hidden)
+}
+
+export function setCustomName(jid: string, name: string): Promise<void> {
+  return SetCustomName(jid, name)
+}
+
+export function pickCustomAvatar(jid: string): Promise<boolean> {
+  return PickCustomAvatar(jid)
+}
+
+export function clearCustomAvatar(jid: string): Promise<void> {
+  return ClearCustomAvatar(jid)
+}
+
+export function updateGroupName(chatId: string, name: string): Promise<void> {
+  return UpdateGroupName(chatId, name)
+}
+
+export function updateGroupTopic(chatId: string, topic: string): Promise<void> {
+  return UpdateGroupTopic(chatId, topic)
+}
+
+export function pickAndSetGroupPhoto(chatId: string): Promise<boolean> {
+  return PickAndSetGroupPhoto(chatId)
+}
+
+export function removeGroupPhoto(chatId: string): Promise<void> {
+  return RemoveGroupPhoto(chatId)
 }

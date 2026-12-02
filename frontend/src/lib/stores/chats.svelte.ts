@@ -1,10 +1,12 @@
 import { store } from '../../../wailsjs/go/models'
 import {
+  clearCustomAvatar as apiClearCustomAvatar,
   deleteMessage as apiDeleteMessage,
   downloadMedia,
   getChat,
   getChats,
   getMessages,
+  getSelfIDs,
   getSelfJID,
   markChatRead,
   onBackendReady,
@@ -20,13 +22,16 @@ import {
   onTypingEvent,
   openMediaFile,
   pickAndSendFile,
+  pickCustomAvatar as apiPickCustomAvatar,
   sendLocalFile,
   sendMessage,
   sendReaction as apiSendReaction,
   setActiveChat,
   setChatArchive,
+  setChatHidden,
   setChatMute,
   setChatPin,
+  setCustomName as apiSetCustomName,
   uploadMediaFile,
   type MediaEventPayload,
   type ReactionEventPayload,
@@ -61,6 +66,8 @@ class ChatsStore {
   hasMoreChats = $state(true)
   loadingChats = $state(false)
   selfJID = $state('')
+  selfIDs = $state<string[]>([])
+  avatarVersions = $state<Record<string, number>>({})
 
   activeChatId = $state<string | null>(null)
   messages = $state<store.Message[]>([])
@@ -107,6 +114,9 @@ class ChatsStore {
     })
     const offContact = onContactEvent(() => {
       this.scheduleReload()
+      if (this.activeChatId) {
+        void this.refreshActiveMessages()
+      }
     })
     const offMsg = onMessageEvent((evt) => {
       void this.handleIncomingMessage(evt.chatId)
@@ -251,12 +261,27 @@ class ChatsStore {
     this.loadingChat = true
     this.loadingOlder = false
 
-    if (!this.chats.some((c) => c.id === chatId)) {
+    let selectedChat = this.chats.find((c) => c.id === chatId) ?? null
+    if (!selectedChat) {
       try {
         const fetched = await getChat(chatId)
         if (fetched && token === this.selectToken) {
-          this.chats = [fetched, ...this.chats].sort(compareChats)
+          selectedChat = fetched
+          if (fetched.hidden) {
+            await setChatHidden(chatId, false)
+            selectedChat = store.Chat.createFrom({ ...fetched, hidden: false })
+          }
+          this.chats = [selectedChat, ...this.chats.filter((c) => c.id !== chatId)].sort(compareChats)
         }
+      } catch {
+        // Ignore
+      }
+    } else if (selectedChat.hidden) {
+      try {
+        await setChatHidden(chatId, false)
+        this.chats = this.chats.map((c) =>
+          c.id === chatId ? store.Chat.createFrom({ ...c, hidden: false }) : c,
+        )
       } catch {
         // Ignore
       }
@@ -532,17 +557,40 @@ class ChatsStore {
 
   private async refreshSelfJID(): Promise<void> {
     try {
-      const jid = await getSelfJID()
+      const [jid, ids] = await Promise.all([getSelfJID(), getSelfIDs()])
       if (jid) this.selfJID = jid
+      if (ids && ids.length > 0) this.selfIDs = ids
     } catch {
       // Ignore while initializing
     }
+  }
+
+  private async refreshActiveMessages(): Promise<void> {
+    const chatId = this.activeChatId
+    if (!chatId) return
+    try {
+      const latest = await getMessages(chatId, 0, '', Math.max(MSG_PAGE_SIZE, this.messages.length))
+      if (this.activeChatId !== chatId || !latest) return
+      this.messages = latest
+    } catch {
+      // Ignore
+    }
+  }
+
+  bumpAvatarVersion(jid: string): void {
+    if (!jid) return
+    const next = (this.avatarVersions[jid] ?? 0) + 1
+    this.avatarVersions = { ...this.avatarVersions, [jid]: next }
   }
 
   private async refreshChat(chatId: string): Promise<void> {
     try {
       const updated = await getChat(chatId)
       if (!updated) return
+      if (updated.hidden) {
+        this.chats = this.chats.filter((c) => c.id !== chatId)
+        return
+      }
       const idx = this.chats.findIndex((c) => c.id === chatId)
       if (idx === -1) {
         this.chats = [updated, ...this.chats].sort(compareChats)
@@ -652,6 +700,64 @@ class ChatsStore {
       await setChatMute(chat.id, mute, durationSec)
       await this.refreshChat(chat.id)
       this.showToast(mute ? 'Chat muted' : 'Chat unmuted')
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err)
+      this.showToast(text, true)
+    }
+  }
+
+  async hideChat(chat: store.Chat): Promise<void> {
+    try {
+      await setChatHidden(chat.id, true)
+      this.chats = this.chats.filter((c) => c.id !== chat.id)
+      if (this.activeChatId === chat.id) {
+        this.activeChatId = null
+        this.messages = []
+        void setActiveChat('').catch(() => {})
+      }
+      this.showToast('Chat hidden from sidebar (search or new message will restore it)')
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err)
+      this.showToast(text, true)
+    }
+  }
+
+  async setCustomName(jid: string, name: string): Promise<void> {
+    try {
+      await apiSetCustomName(jid, name)
+      await this.refreshChat(jid)
+      if (this.activeChatId) {
+        void this.refreshActiveMessages()
+      }
+      this.showToast(name.trim() ? 'Local name updated' : 'Local name reset')
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err)
+      this.showToast(text, true)
+    }
+  }
+
+  async pickCustomAvatar(jid: string): Promise<boolean> {
+    try {
+      const changed = await apiPickCustomAvatar(jid)
+      if (changed) {
+        this.bumpAvatarVersion(jid)
+        await this.refreshChat(jid)
+        this.showToast('Local avatar updated')
+      }
+      return changed
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err)
+      this.showToast(text, true)
+      return false
+    }
+  }
+
+  async clearCustomAvatar(jid: string): Promise<void> {
+    try {
+      await apiClearCustomAvatar(jid)
+      this.bumpAvatarVersion(jid)
+      await this.refreshChat(jid)
+      this.showToast('Local avatar reset')
     } catch (err) {
       const text = err instanceof Error ? err.message : String(err)
       this.showToast(text, true)

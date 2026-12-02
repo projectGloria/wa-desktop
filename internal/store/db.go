@@ -10,7 +10,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 3
+const currentSchemaVersion = 4
 
 // Store owns the local SQLite message cache database.
 type Store struct {
@@ -80,6 +80,11 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("apply schema v3: %w", err)
 		}
 	}
+	if version < 4 {
+		if _, err := tx.ExecContext(ctx, schemaV4); err != nil {
+			return fmt.Errorf("apply schema v4: %w", err)
+		}
+	}
 
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d;", currentSchemaVersion)); err != nil {
 		return fmt.Errorf("set schema version: %w", err)
@@ -98,7 +103,7 @@ func (s *Store) Clear(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	for _, tbl := range []string{"reactions", "media", "messages", "chats", "contacts"} {
+	for _, tbl := range []string{"reactions", "media", "messages", "chats", "contacts", "local_overrides"} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
 			return fmt.Errorf("clear %s: %w", tbl, err)
 		}
@@ -225,4 +230,15 @@ CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF body ON messages BEGIN
 END;
 
 INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
+`
+
+const schemaV4 = `
+ALTER TABLE chats ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS local_overrides (
+	jid         TEXT PRIMARY KEY,
+	custom_name TEXT NOT NULL DEFAULT '',
+	avatar_path TEXT NOT NULL DEFAULT '',
+	updated_at  INTEGER NOT NULL DEFAULT 0
+);
 `

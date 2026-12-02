@@ -56,11 +56,12 @@ type Backend interface {
 
 // Manager owns the on-disk media cache (files, thumbnails, avatars) and lazy downloads.
 type Manager struct {
-	baseDir   string
-	filesDir  string
-	thumbsDir string
-	avatarDir string
-	maxBytes  int64
+	baseDir         string
+	filesDir        string
+	thumbsDir       string
+	avatarDir       string
+	customAvatarDir string
+	maxBytes        int64
 
 	store   *store.Store
 	backend Backend
@@ -87,17 +88,19 @@ func NewManager(baseDir string, st *store.Store, maxBytes int64, onEvent func(Me
 	filesDir := filepath.Join(baseDir, "files")
 	thumbsDir := filepath.Join(baseDir, "thumbs")
 	avatarDir := filepath.Join(baseDir, "avatars")
-	for _, d := range []string{filesDir, thumbsDir, avatarDir} {
+	customAvatarDir := filepath.Join(baseDir, "custom-avatars")
+	for _, d := range []string{filesDir, thumbsDir, avatarDir, customAvatarDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, fmt.Errorf("create media cache dir %s: %w", d, err)
 		}
 	}
 	return &Manager{
-		baseDir:   baseDir,
-		filesDir:  filesDir,
-		thumbsDir: thumbsDir,
-		avatarDir: avatarDir,
-		maxBytes:  maxBytes,
+		baseDir:         baseDir,
+		filesDir:        filesDir,
+		thumbsDir:       thumbsDir,
+		avatarDir:       avatarDir,
+		customAvatarDir: customAvatarDir,
+		maxBytes:        maxBytes,
 		store:     st,
 		onEvent:   onEvent,
 		httpCli:   &http.Client{Timeout: 15 * time.Second},
@@ -284,10 +287,18 @@ func (m *Manager) failDownload(ctx context.Context, rec store.MediaRecord, err e
 }
 
 // EnsureAvatar returns the local path of a contact/group profile picture, fetching lazily if needed.
+// Local custom avatars take precedence over WhatsApp avatars.
 // Returns ("", nil) when the contact has no profile picture or privacy hides it.
 func (m *Manager) EnsureAvatar(ctx context.Context, jid string) (string, error) {
 	if jid == "" {
 		return "", nil
+	}
+	if m.store != nil {
+		if lo, err := m.store.GetLocalOverride(ctx, jid); err == nil && lo != nil && lo.AvatarPath != "" {
+			if info, statErr := os.Stat(lo.AvatarPath); statErr == nil && info.Size() > 0 {
+				return lo.AvatarPath, nil
+			}
+		}
 	}
 	dst := filepath.Join(m.avatarDir, mediaHash("avatar", jid)+".jpg")
 	if info, err := os.Stat(dst); err == nil && info.Size() > 0 {
@@ -330,12 +341,83 @@ func (m *Manager) EnsureAvatar(ctx context.Context, jid string) (string, error) 
 	return path, err
 }
 
+type fullAvatarBackend interface {
+	GetFullProfilePictureURL(ctx context.Context, jid string) (string, error)
+}
+
+// EnsureAvatarFull returns a local path to the full-resolution profile picture for jid,
+// preferring local custom avatars and falling back to the preview avatar if unavailable.
+func (m *Manager) EnsureAvatarFull(ctx context.Context, jid string) (string, error) {
+	if jid == "" {
+		return "", nil
+	}
+	if m.store != nil {
+		if lo, err := m.store.GetLocalOverride(ctx, jid); err == nil && lo != nil && lo.AvatarPath != "" {
+			if info, statErr := os.Stat(lo.AvatarPath); statErr == nil && info.Size() > 0 {
+				return lo.AvatarPath, nil
+			}
+		}
+	}
+	dst := filepath.Join(m.avatarDir, mediaHash("avatar-full", jid)+".jpg")
+	if info, err := os.Stat(dst); err == nil && info.Size() > 0 {
+		if time.Since(info.ModTime()) < avatarCacheTTL {
+			return dst, nil
+		}
+	}
+
+	backend := m.getBackend()
+	fb, ok := backend.(fullAvatarBackend)
+	if !ok || fb == nil {
+		return m.EnsureAvatar(ctx, jid)
+	}
+
+	key := "avatar-full\x00" + jid
+	m.mu.Lock()
+	if existing, found := m.inFlight[key]; found {
+		m.mu.Unlock()
+		select {
+		case <-existing.done:
+			if existing.path != "" {
+				return existing.path, existing.err
+			}
+			return m.EnsureAvatar(ctx, jid)
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	call := &inFlightCall{done: make(chan struct{})}
+	m.inFlight[key] = call
+	m.mu.Unlock()
+
+	path, err := m.fetchAvatarURLToFile(ctx, fb.GetFullProfilePictureURL, jid, dst, false)
+
+	m.mu.Lock()
+	call.path = path
+	call.err = err
+	close(call.done)
+	delete(m.inFlight, key)
+	m.mu.Unlock()
+
+	if err == nil && path != "" {
+		return path, nil
+	}
+	return m.EnsureAvatar(ctx, jid)
+}
+
 func (m *Manager) fetchAvatarOnce(ctx context.Context, jid, dst string) (string, error) {
 	backend := m.getBackend()
 	if backend == nil {
 		return "", nil
 	}
+	return m.fetchAvatarURLToFile(ctx, backend.GetProfilePictureURL, jid, dst, true)
+}
 
+func (m *Manager) fetchAvatarURLToFile(
+	ctx context.Context,
+	getURL func(context.Context, string) (string, error),
+	jid, dst string,
+	cacheNeg bool,
+) (string, error) {
 	select {
 	case m.avatarSem <- struct{}{}:
 		defer func() { <-m.avatarSem }()
@@ -343,11 +425,13 @@ func (m *Manager) fetchAvatarOnce(ctx context.Context, jid, dst string) (string,
 		return "", ctx.Err()
 	}
 
-	url, err := backend.GetProfilePictureURL(ctx, jid)
+	url, err := getURL(ctx, jid)
 	if err != nil || url == "" {
-		m.mu.Lock()
-		m.avatarNeg[jid] = time.Now().Add(avatarNegTTL)
-		m.mu.Unlock()
+		if cacheNeg {
+			m.mu.Lock()
+			m.avatarNeg[jid] = time.Now().Add(avatarNegTTL)
+			m.mu.Unlock()
+		}
 		return "", nil
 	}
 
@@ -361,9 +445,11 @@ func (m *Manager) fetchAvatarOnce(ctx context.Context, jid, dst string) (string,
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		m.mu.Lock()
-		m.avatarNeg[jid] = time.Now().Add(avatarNegTTL)
-		m.mu.Unlock()
+		if cacheNeg {
+			m.mu.Lock()
+			m.avatarNeg[jid] = time.Now().Add(avatarNegTTL)
+			m.mu.Unlock()
+		}
 		return "", nil
 	}
 
@@ -372,7 +458,7 @@ func (m *Manager) fetchAvatarOnce(ctx context.Context, jid, dst string) (string,
 	if err != nil {
 		return "", err
 	}
-	_, copyErr := io.Copy(f, io.LimitReader(resp.Body, 2<<20))
+	_, copyErr := io.Copy(f, io.LimitReader(resp.Body, 4<<20))
 	closeErr := f.Close()
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(tmp)
@@ -386,6 +472,103 @@ func (m *Manager) fetchAvatarOnce(ctx context.Context, jid, dst string) (string,
 		return "", err
 	}
 	return dst, nil
+}
+
+// SetCustomAvatar copies a user-selected image into the persistent custom-avatars directory
+// and records the local override in SQLite.
+func (m *Manager) SetCustomAvatar(ctx context.Context, jid, srcPath string) (string, error) {
+	if jid == "" || srcPath == "" {
+		return "", errors.New("missing jid or source path")
+	}
+	ext := strings.ToLower(filepath.Ext(srcPath))
+	switch ext {
+	case ".jpg", ".jpeg", ".png", ".webp", ".gif":
+	default:
+		ext = ".jpg"
+	}
+
+	if m.store != nil {
+		if prev, err := m.store.GetLocalOverride(ctx, jid); err == nil && prev != nil && prev.AvatarPath != "" {
+			_ = os.Remove(prev.AvatarPath)
+		}
+	}
+
+	dst := filepath.Join(m.customAvatarDir, mediaHash("custom-avatar", jid)+ext)
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return "", fmt.Errorf("open custom avatar: %w", err)
+	}
+	defer func() { _ = src.Close() }()
+
+	tmp := dst + ".tmp"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", fmt.Errorf("create custom avatar: %w", err)
+	}
+	_, copyErr := io.Copy(out, io.LimitReader(src, 10<<20))
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(tmp)
+		if copyErr != nil {
+			return "", fmt.Errorf("copy custom avatar: %w", copyErr)
+		}
+		return "", fmt.Errorf("close custom avatar: %w", closeErr)
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("commit custom avatar: %w", err)
+	}
+	if m.store != nil {
+		if err := m.store.SetLocalAvatarPath(ctx, jid, dst); err != nil {
+			return "", err
+		}
+	}
+	return dst, nil
+}
+
+// ClearCustomAvatar removes any local custom avatar override for jid.
+func (m *Manager) ClearCustomAvatar(ctx context.Context, jid string) error {
+	if jid == "" {
+		return nil
+	}
+	if m.store != nil {
+		if prev, err := m.store.GetLocalOverride(ctx, jid); err == nil && prev != nil && prev.AvatarPath != "" {
+			_ = os.Remove(prev.AvatarPath)
+		}
+		if err := m.store.SetLocalAvatarPath(ctx, jid, ""); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// InvalidateAvatar removes the cached WhatsApp profile picture for jid so the next request re-fetches it.
+func (m *Manager) InvalidateAvatar(jid string) {
+	if jid == "" {
+		return
+	}
+	_ = os.Remove(filepath.Join(m.avatarDir, mediaHash("avatar", jid)+".jpg"))
+	_ = os.Remove(filepath.Join(m.avatarDir, mediaHash("avatar-full", jid)+".jpg"))
+	m.mu.Lock()
+	delete(m.avatarNeg, jid)
+	m.mu.Unlock()
+}
+
+// CacheAvatarBytes immediately writes new avatar bytes to the avatar cache for jid.
+func (m *Manager) CacheAvatarBytes(jid string, data []byte) {
+	if jid == "" || len(data) == 0 {
+		return
+	}
+	for _, prefix := range []string{"avatar", "avatar-full"} {
+		dst := filepath.Join(m.avatarDir, mediaHash(prefix, jid)+".jpg")
+		tmp := dst + ".tmp"
+		if err := os.WriteFile(tmp, data, 0o600); err == nil {
+			_ = os.Rename(tmp, dst)
+		}
+	}
+	m.mu.Lock()
+	delete(m.avatarNeg, jid)
+	m.mu.Unlock()
 }
 
 // SetMaxBytes updates the disk cache size cap and triggers LRU eviction if needed.

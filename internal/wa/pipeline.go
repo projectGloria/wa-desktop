@@ -77,6 +77,8 @@ func (m *Manager) handleMessage(evt *events.Message) {
 		}
 	}
 
+	preview = m.ResolveMentionText(ctx, preview)
+
 	if err := m.cache.UpsertMessage(ctx, msg, media, evt.Info.IsGroup, preview); err != nil {
 		log.Printf("wa: persist message failed (chat=%s): %v", msg.ChatID, err)
 		return
@@ -258,12 +260,8 @@ func (m *Manager) handleChatPresence(evt *events.ChatPresence) {
 	senderID := canonicalJID(evt.Sender)
 	var senderName string
 	if evt.IsGroup && m.cache != nil && senderID != "" {
-		if ct, err := m.cache.GetContact(context.Background(), senderID); err == nil && ct != nil {
-			if ct.FullName != "" {
-				senderName = ct.FullName
-			} else if ct.PushName != "" {
-				senderName = ct.PushName
-			}
+		if resolved, err := m.cache.ResolveDisplayName(context.Background(), senderID); err == nil && resolved != "" {
+			senderName = resolved
 		}
 	}
 	m.cb.OnTyping(TypingEvent{

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -15,7 +16,11 @@ import (
 	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+
+	"wa-desktop/internal/store"
 )
+
+var mentionTokenRe = regexp.MustCompile(`@(\d{7,20})`)
 
 // ReactionEvent is emitted when a reaction is added, updated, or removed on a message.
 type ReactionEvent struct {
@@ -47,6 +52,9 @@ type GroupInfo struct {
 	CreatedAt        int64                  `json:"createdAt"`
 	ParticipantCount int                    `json:"participantCount"`
 	Participants     []GroupParticipantInfo `json:"participants"`
+	IsLocked         bool                   `json:"isLocked"`
+	SelfIsAdmin      bool                   `json:"selfIsAdmin"`
+	CanEditInfo      bool                   `json:"canEditInfo"`
 }
 
 // SelfJID returns the canonical JID of the currently logged-in account, or "".
@@ -57,6 +65,26 @@ func (m *Manager) SelfJID() string {
 		return ""
 	}
 	return canonicalJID(*m.client.Store.ID)
+}
+
+// SelfLID returns the canonical LID of the currently logged-in account, or "".
+func (m *Manager) SelfLID() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.client == nil || m.client.Store == nil || m.client.Store.LID.IsEmpty() {
+		return ""
+	}
+	return canonicalJID(m.client.Store.LID)
+}
+
+// SelfPushName returns the push name of the logged-in account, or "".
+func (m *Manager) SelfPushName() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.client == nil || m.client.Store == nil {
+		return ""
+	}
+	return strings.TrimSpace(m.client.Store.PushName)
 }
 
 // GetGroupInfo fetches group metadata and participants from WhatsApp and resolves cached names.
@@ -82,6 +110,8 @@ func (m *Manager) GetGroupInfo(ctx context.Context, chatID string) (*GroupInfo, 
 	}
 
 	selfJID := m.SelfJID()
+	selfLID := m.SelfLID()
+	selfIsAdmin := false
 	participants := make([]GroupParticipantInfo, 0, len(info.Participants))
 	for _, p := range info.Participants {
 		pj := canonicalJID(p.JID)
@@ -92,28 +122,33 @@ func (m *Manager) GetGroupInfo(ctx context.Context, chatID string) (*GroupInfo, 
 			phone = "+" + p.JID.User
 		}
 
-		name := strings.TrimSpace(p.DisplayName)
-		if name == "" && m.cache != nil {
-			if c, err := m.cache.GetContact(ctx, pj); err == nil && c != nil {
-				if c.FullName != "" {
-					name = c.FullName
-				} else if c.PushName != "" {
-					name = c.PushName
-				}
+		name := ""
+		if m.cache != nil {
+			if resolved, err := m.cache.ResolveDisplayName(ctx, pj); err == nil && resolved != "" {
+				name = resolved
 			}
 			if name == "" && !p.PhoneNumber.IsEmpty() {
-				if c, err := m.cache.GetContact(ctx, canonicalJID(p.PhoneNumber)); err == nil && c != nil {
-					if c.FullName != "" {
-						name = c.FullName
-					} else if c.PushName != "" {
-						name = c.PushName
-					}
+				if resolved, err := m.cache.ResolveDisplayName(ctx, canonicalJID(p.PhoneNumber)); err == nil && resolved != "" {
+					name = resolved
 				}
 			}
 		}
-		if pj == selfJID || (!p.PhoneNumber.IsEmpty() && canonicalJID(p.PhoneNumber) == selfJID) {
+		if name == "" {
+			name = strings.TrimSpace(p.DisplayName)
+		}
+
+		isSelf := (selfJID != "" && (pj == selfJID || (!p.PhoneNumber.IsEmpty() && canonicalJID(p.PhoneNumber) == selfJID))) ||
+			(selfLID != "" && pj == selfLID)
+		if isSelf {
+			if p.IsAdmin || p.IsSuperAdmin {
+				selfIsAdmin = true
+			}
 			if name == "" {
-				name = "You"
+				if push := m.SelfPushName(); push != "" {
+					name = push + " (You)"
+				} else {
+					name = "You"
+				}
 			} else {
 				name += " (You)"
 			}
@@ -158,7 +193,255 @@ func (m *Manager) GetGroupInfo(ctx context.Context, chatID string) (*GroupInfo, 
 		CreatedAt:        info.GroupCreated.Unix(),
 		ParticipantCount: count,
 		Participants:     participants,
+		IsLocked:         info.IsLocked,
+		SelfIsAdmin:      selfIsAdmin,
+		CanEditInfo:      !info.IsLocked || selfIsAdmin,
 	}, nil
+}
+
+// UpdateGroupName updates a group's subject on WhatsApp and in the local cache.
+func (m *Manager) UpdateGroupName(ctx context.Context, chatID, name string) error {
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || !cli.IsConnected() {
+		return errors.New("not connected to WhatsApp")
+	}
+	jid, err := types.ParseJID(chatID)
+	if err != nil || jid.Server != types.GroupServer {
+		return errors.New("invalid group jid")
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("group name cannot be empty")
+	}
+	opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := cli.SetGroupName(opCtx, jid, name); err != nil {
+		return fmt.Errorf("update group name: %w", err)
+	}
+	canon := canonicalJID(jid)
+	if m.cache != nil {
+		if err := m.cache.UpdateChatName(opCtx, canon, name); err != nil {
+			log.Printf("wa: update cached group name failed: %v", err)
+		}
+	}
+	if m.cb.OnChatUpdate != nil {
+		m.cb.OnChatUpdate(ChatUpdateEvent{ChatID: canon})
+	}
+	return nil
+}
+
+// UpdateGroupTopic updates a group's description on WhatsApp.
+func (m *Manager) UpdateGroupTopic(ctx context.Context, chatID, topic string) error {
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || !cli.IsConnected() {
+		return errors.New("not connected to WhatsApp")
+	}
+	jid, err := types.ParseJID(chatID)
+	if err != nil || jid.Server != types.GroupServer {
+		return errors.New("invalid group jid")
+	}
+	opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := cli.SetGroupTopic(opCtx, jid, "", "", strings.TrimSpace(topic)); err != nil {
+		return fmt.Errorf("update group description: %w", err)
+	}
+	return nil
+}
+
+// UpdateGroupPhoto sets (or removes when jpegBytes is nil) a group's icon on WhatsApp.
+func (m *Manager) UpdateGroupPhoto(ctx context.Context, chatID string, jpegBytes []byte) error {
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || !cli.IsConnected() {
+		return errors.New("not connected to WhatsApp")
+	}
+	jid, err := types.ParseJID(chatID)
+	if err != nil || jid.Server != types.GroupServer {
+		return errors.New("invalid group jid")
+	}
+	opCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if _, err := cli.SetGroupPhoto(opCtx, jid, jpegBytes); err != nil {
+		return fmt.Errorf("update group photo: %w", err)
+	}
+	if m.cb.OnChatUpdate != nil {
+		m.cb.OnChatUpdate(ChatUpdateEvent{ChatID: canonicalJID(jid)})
+	}
+	return nil
+}
+
+// ResolveMentions populates Message.Mentions for any @<digits> tokens found in message bodies or quoted previews.
+func (m *Manager) ResolveMentions(ctx context.Context, msgs []store.Message) {
+	if len(msgs) == 0 {
+		return
+	}
+	resolved := make(map[string]string)
+	for i := range msgs {
+		var matches [][]string
+		if strings.Contains(msgs[i].Body, "@") {
+			matches = append(matches, mentionTokenRe.FindAllStringSubmatch(msgs[i].Body, -1)...)
+		}
+		if strings.Contains(msgs[i].ReplyToPreview, "@") {
+			matches = append(matches, mentionTokenRe.FindAllStringSubmatch(msgs[i].ReplyToPreview, -1)...)
+		}
+		if len(matches) == 0 {
+			continue
+		}
+		for _, match := range matches {
+			digits := match[1]
+			name, ok := resolved[digits]
+			if !ok {
+				name = m.resolveMentionDigits(ctx, digits)
+				resolved[digits] = name
+			}
+			if name != "" {
+				if msgs[i].Mentions == nil {
+					msgs[i].Mentions = make(map[string]string)
+				}
+				msgs[i].Mentions[digits] = name
+			}
+		}
+	}
+}
+
+// ResolvePhoneNumber returns a formatted "+<digits>" phone number for a direct chat JID,
+// resolving @lid JIDs via whatsmeow's LID store when available. Returns "" for groups or
+// unresolved LIDs so raw internal LIDs are never displayed as fake phone numbers.
+func (m *Manager) ResolvePhoneNumber(ctx context.Context, jid string) string {
+	parsed, err := types.ParseJID(jid)
+	if err != nil || parsed.User == "" {
+		return ""
+	}
+	if parsed.Server == types.DefaultUserServer {
+		return "+" + parsed.User
+	}
+	if parsed.Server != types.HiddenUserServer {
+		return ""
+	}
+
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || cli.Store == nil {
+		return ""
+	}
+	if !cli.Store.LID.IsEmpty() && cli.Store.LID.User == parsed.User && cli.Store.ID != nil && cli.Store.ID.User != "" {
+		return "+" + cli.Store.ID.User
+	}
+	if cli.Store.LIDs != nil {
+		if pn, err := cli.Store.LIDs.GetPNForLID(ctx, parsed); err == nil && !pn.IsEmpty() && pn.User != "" {
+			return "+" + pn.User
+		}
+	}
+	return ""
+}
+
+// ResolveMentionText replaces @<digits> tokens in a short preview string with resolved display names.
+func (m *Manager) ResolveMentionText(ctx context.Context, text string) string {
+	if !strings.Contains(text, "@") {
+		return text
+	}
+	return mentionTokenRe.ReplaceAllStringFunc(text, func(token string) string {
+		digits := token[1:]
+		if name := m.resolveMentionDigits(ctx, digits); name != "" {
+			return "@" + name
+		}
+		return token
+	})
+}
+
+func (m *Manager) resolveMentionDigits(ctx context.Context, digits string) string {
+	if digits == "" {
+		return ""
+	}
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+
+	// 1. Check if digits match our own phone JID or LID.
+	if cli != nil && cli.Store != nil {
+		isSelf := false
+		if cli.Store.ID != nil && cli.Store.ID.User == digits {
+			isSelf = true
+		}
+		if !cli.Store.LID.IsEmpty() && cli.Store.LID.User == digits {
+			isSelf = true
+		}
+		if isSelf {
+			if push := strings.TrimSpace(cli.Store.PushName); push != "" {
+				return push
+			}
+			return "You"
+		}
+	}
+
+	// 2. Check local cache (local_overrides -> contacts -> chats) for both @lid and @s.whatsapp.net.
+	lidStr := digits + "@" + types.HiddenUserServer
+	pnStr := digits + "@" + types.DefaultUserServer
+	if m.cache != nil {
+		if name, err := m.cache.ResolveDisplayName(ctx, lidStr); err == nil && name != "" {
+			return name
+		}
+		if name, err := m.cache.ResolveDisplayName(ctx, pnStr); err == nil && name != "" {
+			return name
+		}
+	}
+
+	// 3. Resolve LID -> PN via whatsmeow's LID store, then look up name in cache or session contacts.
+	if cli != nil && cli.Store != nil {
+		if cli.Store.LIDs != nil {
+			lidJID := types.NewJID(digits, types.HiddenUserServer)
+			if pn, err := cli.Store.LIDs.GetPNForLID(ctx, lidJID); err == nil && !pn.IsEmpty() {
+				pnCanon := canonicalJID(pn)
+				if m.cache != nil {
+					if name, err := m.cache.ResolveDisplayName(ctx, pnCanon); err == nil && name != "" {
+						return name
+					}
+				}
+				if cli.Store.Contacts != nil {
+					if info, err := cli.Store.Contacts.GetContact(ctx, pn.ToNonAD()); err == nil && info.Found {
+						if name := bestContactInfoName(info); name != "" {
+							return name
+						}
+					}
+				}
+				if pn.User != "" {
+					return "+" + pn.User
+				}
+			}
+		}
+		if cli.Store.Contacts != nil {
+			pnJID := types.NewJID(digits, types.DefaultUserServer)
+			if info, err := cli.Store.Contacts.GetContact(ctx, pnJID); err == nil && info.Found {
+				if name := bestContactInfoName(info); name != "" {
+					return name
+				}
+			}
+		}
+	}
+
+	return ""
+}
+
+func bestContactInfoName(info types.ContactInfo) string {
+	if s := strings.TrimSpace(info.FullName); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(info.FirstName); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(info.BusinessName); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(info.PushName); s != "" {
+		return s
+	}
+	return ""
 }
 
 // SendReaction sends (or removes when emoji == "") a reaction on targetMessageID and persists it locally.

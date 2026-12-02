@@ -5,10 +5,11 @@
   import {
     dayKey,
     displayChatName,
+    formatChatSubtitle,
     formatDateSeparator,
-    formatJidLabel,
   } from '../utils/format'
   import Avatar from './Avatar.svelte'
+  import CustomizeChatModal from './CustomizeChatModal.svelte'
   import GroupInfoDrawer from './GroupInfoDrawer.svelte'
   import MessageBubble from './MessageBubble.svelte'
   import MessageComposer from './MessageComposer.svelte'
@@ -39,12 +40,16 @@
   let readyForOlder = false
   let fetchingOlder = false
   let lastOlderFetchAt = 0
+  let stickToBottom = true
+  let programmaticScroll = false
+  let pendingScrollDelta = 0
 
   let dragDepth = 0
   let dragOver = $state(false)
   let lightbox = $state<{ url: string; caption: string } | null>(null)
   let groupInfoOpen = $state(false)
   let headerMenuOpen = $state(false)
+  let customizeChat = $state<store.Chat | null>(null)
 
   let activeChat = $derived(chatsStore.activeChat)
   let isGroup = $derived(activeChat?.isGroup ?? false)
@@ -88,7 +93,12 @@
     const m = row.message
     let h = 36
     if (m.type === 'image' || m.type === 'video') {
-      h += 176
+      if (m.media?.width && m.media?.height) {
+        const scale = Math.min(1, 300 / m.media.width, 320 / m.media.height)
+        h += Math.max(80, Math.round(m.media.height * scale)) + 8
+      } else {
+        h += 220
+      }
       if (m.body) h += Math.max(1, Math.ceil(m.body.length / 44)) * 20
     } else if (m.type === 'sticker') {
       h += 140
@@ -142,12 +152,41 @@
 
   let visibleRows = $derived(rows.slice(visibleRange.start, visibleRange.end))
 
+  function scrollToBottom(): void {
+    if (!scroller) return
+    programmaticScroll = true
+    const target = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+    scroller.scrollTop = target
+    scrollTop = scroller.scrollTop
+    lastScrollTop = scrollTop
+    requestAnimationFrame(() => {
+      programmaticScroll = false
+    })
+  }
+
   function scheduleHeightFlush(): void {
     if (heightFlushPending) return
     heightFlushPending = true
     requestAnimationFrame(() => {
       heightFlushPending = false
       heightVersion++
+      void tick().then(() => {
+        if (!scroller) return
+        if (stickToBottom) {
+          pendingScrollDelta = 0
+          scrollToBottom()
+        } else if (pendingScrollDelta !== 0) {
+          const delta = pendingScrollDelta
+          pendingScrollDelta = 0
+          programmaticScroll = true
+          scroller.scrollTop = Math.max(0, scroller.scrollTop + delta)
+          scrollTop = scroller.scrollTop
+          lastScrollTop = scrollTop
+          requestAnimationFrame(() => {
+            programmaticScroll = false
+          })
+        }
+      })
     })
   }
 
@@ -158,8 +197,31 @@
     if (h <= 0) return
     const prev = measuredHeights.get(key)
     if (prev !== undefined && Math.abs(prev - h) < 2) return
+
+    if (!stickToBottom && scroller) {
+      const idx = rows.findIndex((r) => r.key === key)
+      if (idx !== -1 && layout.offsets[idx] < scroller.scrollTop) {
+        const oldH = prev ?? estimateRowHeight(rows[idx])
+        pendingScrollDelta += h - oldH
+      }
+    }
+
     measuredHeights.set(key, h)
     scheduleHeightFlush()
+  }
+
+  function remeasureAllMounted(): void {
+    let anyChanged = false
+    for (const [key, node] of rowNodes) {
+      const h = Math.round(node.offsetHeight)
+      if (h > 0) {
+        measuredHeights.set(key, h)
+        anyChanged = true
+      }
+    }
+    if (anyChanged) {
+      scheduleHeightFlush()
+    }
   }
 
   // Measure each mounted row once (batched into a single rAF), never looping via per-row ResizeObservers.
@@ -252,7 +314,13 @@
       lastScrollTop = nextTop
       scrollTop = nextTop
 
+      if (!programmaticScroll) {
+        const distFromBottom = scroller.scrollHeight - (nextTop + scroller.clientHeight)
+        stickToBottom = distFromBottom < 48
+      }
+
       if (
+        !programmaticScroll &&
         readyForOlder &&
         scrollingUp &&
         nextTop < 160 &&
@@ -264,7 +332,7 @@
     })
   }
 
-  // Single ResizeObserver for the viewport container only (updates height & invalidates row heights on width change)
+  // Single ResizeObserver for the viewport container only (updates height & remeasures mounted rows on width change)
   $effect(() => {
     const el = scroller
     if (!el) return
@@ -273,11 +341,22 @@
     const ro = new ResizeObserver(() => {
       const w = el.clientWidth
       const h = el.clientHeight || 600
-      if (h !== viewportHeight) viewportHeight = h
-      if (Math.abs(w - lastWidth) >= 4) {
+      const widthChanged = Math.abs(w - lastWidth) >= 2
+      const heightChanged = h !== viewportHeight
+
+      if (heightChanged) viewportHeight = h
+
+      if (widthChanged) {
         lastWidth = w
         measuredHeights.clear()
-        scheduleHeightFlush()
+        pendingScrollDelta = 0
+        requestAnimationFrame(() => {
+          remeasureAllMounted()
+        })
+      } else if (heightChanged && stickToBottom) {
+        requestAnimationFrame(() => {
+          scrollToBottom()
+        })
       }
     })
     ro.observe(el)
@@ -292,14 +371,14 @@
       groupInfoOpen = false
       headerMenuOpen = false
       readyForOlder = false
+      stickToBottom = true
+      pendingScrollDelta = 0
       measuredHeights.clear()
       heightVersion += 1
       void tick().then(() => {
         requestAnimationFrame(() => {
           if (!scroller) return
-          scroller.scrollTop = scroller.scrollHeight
-          scrollTop = scroller.scrollTop
-          lastScrollTop = scrollTop
+          scrollToBottom()
           readyForOlder = true
         })
       })
@@ -314,12 +393,10 @@
       const el = scroller
       if (!el) return
       const distFromBottom = el.scrollHeight - (el.scrollTop + el.clientHeight)
-      if (distFromBottom < 140) {
+      if (stickToBottom || distFromBottom < 140) {
+        stickToBottom = true
         void tick().then(() => {
-          if (!scroller) return
-          scroller.scrollTop = scroller.scrollHeight
-          scrollTop = scroller.scrollTop
-          lastScrollTop = scrollTop
+          scrollToBottom()
         })
       }
     })
@@ -364,17 +441,21 @@
     </div>
   {:else}
     {@const title = displayChatName(activeChat.name, activeChat.id)}
+    {@const subtitle = formatChatSubtitle(activeChat)}
     <header class="chat-header">
       <div class="header-main">
-        <Avatar jid={activeChat.id} label={title} size={36} />
+        <Avatar
+          jid={activeChat.id}
+          label={title}
+          size={36}
+          onPreview={(url, caption) => (lightbox = { url, caption })}
+        />
         <div class="header-meta">
           <div class="header-title">{title}</div>
           {#if chatsStore.activeTypingLabel}
             <div class="header-sub typing">{chatsStore.activeTypingLabel}</div>
-          {:else}
-            <div class="header-sub">
-              {activeChat.isGroup ? 'Group chat' : formatJidLabel(activeChat.id)}
-            </div>
+          {:else if subtitle}
+            <div class="header-sub">{subtitle}</div>
           {/if}
         </div>
       </div>
@@ -493,6 +574,29 @@
               >
                 {activeChat.archived ? 'Unarchive chat' : 'Archive chat'}
               </button>
+              <div class="hdr-menu-sep"></div>
+              <button
+                type="button"
+                role="menuitem"
+                onclick={(e) => {
+                  e.stopPropagation()
+                  headerMenuOpen = false
+                  customizeChat = activeChat
+                }}
+              >
+                Customize appearance…
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onclick={(e) => {
+                  e.stopPropagation()
+                  headerMenuOpen = false
+                  void chatsStore.hideChat(activeChat)
+                }}
+              >
+                Hide from sidebar
+              </button>
             </div>
           {/if}
         </div>
@@ -527,6 +631,7 @@
                   {isGroup}
                   grouped={row.grouped}
                   selfJID={chatsStore.selfJID}
+                  selfIDs={chatsStore.selfIDs}
                   onReply={(m) => chatsStore.setReplyTo(m)}
                   onReact={(m, emoji) => void chatsStore.reactToMessage(m, emoji)}
                   onDelete={(m, forEveryone) => void chatsStore.deleteMessage(m, forEveryone)}
@@ -579,9 +684,12 @@
     chatId={activeChat.id}
     chatName={displayChatName(activeChat.name, activeChat.id)}
     onClose={() => (groupInfoOpen = false)}
+    onPreviewAvatar={(url, caption) => (lightbox = { url, caption })}
   />
 {/if}
 </div>
+
+<CustomizeChatModal chat={customizeChat} onClose={() => (customizeChat = null)} />
 
 <style>
   .conversation-shell {
@@ -709,6 +817,12 @@
 
   .hdr-menu button:hover {
     background: var(--bg-hover);
+  }
+
+  .hdr-menu-sep {
+    height: 1px;
+    background: var(--border-subtle);
+    margin: 4px 6px;
   }
 
   .header-meta {
