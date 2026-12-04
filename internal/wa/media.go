@@ -1,7 +1,9 @@
 package wa
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
@@ -143,6 +145,18 @@ func (m *Manager) SendMediaFile(
 	ctx context.Context,
 	chatID, filePath, origName, caption, replyToID string,
 ) (store.Message, error) {
+	return m.sendFile(ctx, chatID, filePath, origName, caption, replyToID, "")
+}
+
+func (m *Manager) SendSticker(ctx context.Context, chatID, path, replyToID string) (store.Message, error) {
+	return m.sendFile(ctx, chatID, path, filepath.Base(path), "", replyToID, "sticker")
+}
+
+func (m *Manager) SendVoice(ctx context.Context, chatID, path, replyToID string) (store.Message, error) {
+	return m.sendFile(ctx, chatID, path, "voice.ogg", "", replyToID, "voice")
+}
+
+func (m *Manager) sendFile(ctx context.Context, chatID, filePath, origName, caption, replyToID, kind string) (store.Message, error) {
 	m.mu.Lock()
 	cli := m.client
 	m.mu.Unlock()
@@ -168,6 +182,21 @@ func (m *Manager) SendMediaFile(
 	}
 	mimeType := detectMimeType(origName, data)
 	msgType, waMediaType := classifyMedia(mimeType)
+	if kind == "sticker" {
+		if http.DetectContentType(data) != "image/webp" {
+			return store.Message{}, errors.New("select a WebP sticker file")
+		}
+		msgType, mimeType, waMediaType = "sticker", "image/webp", whatsmeow.MediaImage
+	}
+	var duration uint32
+	if kind == "voice" {
+		end := bytes.LastIndex(data, []byte("OggS"))
+		if !bytes.HasPrefix(data, []byte("OggS")) || !bytes.Contains(data[:min(len(data), 100)], []byte("OpusHead")) || end < 0 || len(data)-end < 27 {
+			return store.Message{}, errors.New("invalid Ogg Opus recording")
+		}
+		duration = max(1, uint32(binary.LittleEndian.Uint64(data[end+6:end+14])/48000))
+		msgType, mimeType, waMediaType = "audio", "audio/ogg; codecs=opus", whatsmeow.MediaAudio
+	}
 	caption = strings.TrimSpace(caption)
 
 	msgID := string(cli.GenerateMessageID())
@@ -202,6 +231,15 @@ func (m *Manager) SendMediaFile(
 
 	waMsg, preview := buildOutgoingMediaMessage(msgType, mimeType, origName, caption, upResp, ctxInfo)
 
+	if kind == "voice" {
+		waMsg.AudioMessage.PTT = proto.Bool(true)
+		waMsg.AudioMessage.Seconds = proto.Uint32(duration)
+		preview = "[Voice message]"
+	}
+	animated := kind == "sticker" && len(data) >= 21 && string(data[12:16]) == "VP8X" && data[20]&2 != 0
+	if kind == "sticker" {
+		waMsg.StickerMessage.IsAnimated = proto.Bool(animated)
+	}
 	cachedPath := ""
 	fileSize := int64(len(data))
 	if m.cb.StoreLocalFile != nil {
@@ -231,8 +269,12 @@ func (m *Manager) SendMediaFile(
 		FileSHA256:    upResp.FileSHA256,
 		FileName:      origName,
 		LastAccessed:  now,
+		IsAnimated:    animated,
+		IsPTT:         kind == "voice", Duration: int(duration),
 	}
 	localMsg.Media = &store.MessageMedia{
+		IsAnimated: animated,
+		IsPTT:      kind == "voice", Duration: int(duration),
 		Mime:     mimeType,
 		Size:     fileSize,
 		Status:   mediaStatus,
@@ -306,6 +348,12 @@ func buildOutgoingMediaMessage(
 	ctxInfo *waE2E.ContextInfo,
 ) (*waE2E.Message, string) {
 	switch msgType {
+	case "sticker":
+		return &waE2E.Message{StickerMessage: &waE2E.StickerMessage{
+			Mimetype: proto.String(mimeType), URL: proto.String(up.URL), DirectPath: proto.String(up.DirectPath),
+			MediaKey: up.MediaKey, FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256,
+			FileLength: proto.Uint64(up.FileLength), ContextInfo: ctxInfo,
+		}}, "[Sticker]"
 	case "image":
 		return &waE2E.Message{
 			ImageMessage: &waE2E.ImageMessage{

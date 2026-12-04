@@ -109,11 +109,12 @@ func parseMessageEvent(evt *events.Message) (store.Message, *store.MediaRecord, 
 			MediaKey:      vid.GetMediaKey(),
 			FileEncSHA256: vid.GetFileEncSHA256(),
 			FileSHA256:    vid.GetFileSHA256(),
+			IsAnimated:    vid.GetGifPlayback(),
 			Duration:      int(vid.GetSeconds()),
 			Width:         int(vid.GetWidth()),
 			Height:        int(vid.GetHeight()),
 		}
-		preview = mediaPreview("[Video]", msg.Body)
+		preview = videoPreview(vid)
 
 	case waMsg.GetAudioMessage() != nil:
 		aud := waMsg.GetAudioMessage()
@@ -227,7 +228,7 @@ func extractQuotedPreview(q *waE2E.Message) string {
 	case q.GetImageMessage() != nil:
 		return mediaPreview("[Photo]", q.GetImageMessage().GetCaption())
 	case q.GetVideoMessage() != nil:
-		return mediaPreview("[Video]", q.GetVideoMessage().GetCaption())
+		return videoPreview(q.GetVideoMessage())
 	case q.GetAudioMessage() != nil:
 		if q.GetAudioMessage().GetPTT() {
 			return "[Voice message]"
@@ -257,4 +258,11 @@ func truncatePreview(s string) string {
 		return s
 	}
 	return string(runes[:119]) + "…"
+}
+
+func videoPreview(video *waE2E.VideoMessage) string {
+	if video.GetGifPlayback() {
+		return mediaPreview("[GIF]", video.GetCaption())
+	}
+	return mediaPreview("[Video]", video.GetCaption())
 }

@@ -17,6 +17,22 @@ import (
 // requests to the media manager once initialized.
 func (a *App) mediaHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/media/favorite" && r.Method == http.MethodGet {
+			mgr, err := a.manager()
+			if err != nil {
+				http.Error(w, "offline", 503)
+				return
+			}
+			data, err := mgr.FavoriteStickerData(r.Context(), r.URL.Query().Get("id"))
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "image/webp")
+			w.Header().Set("Cache-Control", "private, max-age=3600")
+			_, _ = w.Write(data)
+			return
+		}
 		a.mu.Lock()
 		mm := a.mediaMgr
 		a.mu.Unlock()
@@ -57,6 +73,22 @@ func (a *App) PickAttachmentPath() (string, error) {
 		return "", errors.New("window context not ready")
 	}
 	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: "Select image or file to send"})
+}
+
+func (a *App) PickAndSendSticker(chatID, replyToID string) (bool, error) {
+	mgr, err := a.manager()
+	if err != nil {
+		return false, err
+	}
+	path, err := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
+		Title:   "Send a sticker",
+		Filters: []runtime.FileFilter{{DisplayName: "WebP stickers", Pattern: "*.webp"}},
+	})
+	if err != nil || path == "" {
+		return false, err
+	}
+	_, err = mgr.SendSticker(a.ctx, chatID, path, replyToID)
+	return err == nil, err
 }
 
 // PickAndSendFile opens the picker and sends the chosen file to chatID.
@@ -111,4 +143,19 @@ func openPathWithOS(path string) error {
 	default:
 		return exec.Command("xdg-open", path).Start()
 	}
+}
+
+func (a *App) ListFavoriteStickers() ([]string, error) {
+	mgr, err := a.manager()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.ListFavoriteStickers(a.ctx)
+}
+func (a *App) SendFavoriteSticker(chat, id, reply string) error {
+	mgr, err := a.manager()
+	if err != nil {
+		return err
+	}
+	return mgr.SendFavoriteSticker(a.ctx, chat, id, reply)
 }

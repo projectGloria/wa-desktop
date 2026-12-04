@@ -3,6 +3,7 @@ package main
 import (
 	"embed"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,8 +70,17 @@ func main() {
 		CSSDragValue:     "drag",
 		BackgroundColour: &options.RGBA{R: 17, G: 27, B: 33, A: 255},
 		AssetServer: &assetserver.Options{
-			Assets:  assets,
-			Handler: app.mediaHandler(),
+			Assets: assets,
+			Middleware: func(next http.Handler) http.Handler {
+				media := app.mediaHandler()
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasPrefix(r.URL.Path, "/media/") {
+						media.ServeHTTP(w, r)
+						return
+					}
+					next.ServeHTTP(w, r)
+				})
+			},
 		},
 		SingleInstanceLock: &options.SingleInstanceLock{
 			UniqueId:               "wa-desktop-single-instance-7c9f2a10",

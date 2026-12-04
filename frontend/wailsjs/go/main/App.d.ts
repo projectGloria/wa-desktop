@@ -41,6 +41,8 @@ export function HideWindow():Promise<void>;
 
 export function IsWindowMaximised():Promise<boolean>;
 
+export function ListFavoriteStickers():Promise<Array<string>>;
+
 export function Logout():Promise<void>;
 
 export function MarkChatRead(arg1:string):Promise<void>;
@@ -48,6 +50,8 @@ export function MarkChatRead(arg1:string):Promise<void>;
 export function OpenMediaFile(arg1:string,arg2:string):Promise<void>;
 
 export function PickAndSendFile(arg1:string,arg2:string,arg3:string):Promise<store.Message>;
+
+export function PickAndSendSticker(arg1:string,arg2:string):Promise<boolean>;
 
 export function PickAndSetGroupPhoto(arg1:string):Promise<boolean>;
 
@@ -68,6 +72,8 @@ export function SaveWindowGeometry():Promise<void>;
 export function SearchChats(arg1:string,arg2:number):Promise<Array<store.Chat>>;
 
 export function SearchMessages(arg1:string,arg2:string,arg3:number):Promise<Array<store.SearchHit>>;
+
+export function SendFavoriteSticker(arg1:string,arg2:string,arg3:string):Promise<void>;
 
 export function SendLocalFile(arg1:string,arg2:string,arg3:string,arg4:string):Promise<store.Message>;
 

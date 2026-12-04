@@ -10,7 +10,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 4
+const currentSchemaVersion = 5
 
 // Store owns the local SQLite message cache database.
 type Store struct {
@@ -86,6 +86,11 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 
+	if version < 5 {
+		if _, err := tx.ExecContext(ctx, "CREATE TABLE favorite_stickers (id TEXT PRIMARY KEY, payload BLOB NOT NULL)"); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d;", currentSchemaVersion)); err != nil {
 		return fmt.Errorf("set schema version: %w", err)
 	}
@@ -103,7 +108,7 @@ func (s *Store) Clear(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	for _, tbl := range []string{"reactions", "media", "messages", "chats", "contacts", "local_overrides"} {
+	for _, tbl := range []string{"favorite_stickers", "reactions", "media", "messages", "chats", "contacts", "local_overrides"} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
 			return fmt.Errorf("clear %s: %w", tbl, err)
 		}
@@ -242,3 +247,33 @@ CREATE TABLE IF NOT EXISTS local_overrides (
 	updated_at  INTEGER NOT NULL DEFAULT 0
 );
 `
+
+func (s *Store) SetFavoriteSticker(ctx context.Context, id string, data []byte) error {
+	if data == nil {
+		_, err := s.db.ExecContext(ctx, "DELETE FROM favorite_stickers WHERE id=?", id)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, "INSERT INTO favorite_stickers VALUES (?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", id, data)
+	return err
+}
+func (s *Store) FavoriteSticker(ctx context.Context, id string) ([]byte, error) {
+	var data []byte
+	err := s.db.QueryRowContext(ctx, "SELECT payload FROM favorite_stickers WHERE id=?", id).Scan(&data)
+	return data, err
+}
+func (s *Store) FavoriteStickerIDs(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT id FROM favorite_stickers ORDER BY rowid DESC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}

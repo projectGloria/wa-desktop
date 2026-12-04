@@ -22,6 +22,8 @@ import {
   onTypingEvent,
   openMediaFile,
   pickAttachmentPath,
+  pickAndSendSticker,
+  sendFavoriteSticker,
   pickCustomAvatar as apiPickCustomAvatar,
   sendLocalFile,
   sendMessage,
@@ -377,6 +379,24 @@ class ChatsStore {
     } catch (err) {
       if (this.activeChatId === chatId) this.sendError = err instanceof Error ? err.message : String(err)
       return false
+    } finally {
+      this.uploadingMedia = false
+    }
+  }
+
+  async sendSticker(id?: string): Promise<void> {
+    const chatId = this.activeChatId
+    if (!chatId || this.uploadingMedia) return
+    const reply = this.replyTo
+    this.uploadingMedia = true
+    this.sendError = null
+    try {
+      let sent = true
+      if (id) await sendFavoriteSticker(chatId, id, reply?.id ?? '')
+      else sent = await pickAndSendSticker(chatId, reply?.id ?? '')
+      if (sent && this.activeChatId === chatId && this.replyTo === reply) this.replyTo = null
+    } catch (err) {
+      if (this.activeChatId === chatId) this.sendError = String(err)
     } finally {
       this.uploadingMedia = false
     }

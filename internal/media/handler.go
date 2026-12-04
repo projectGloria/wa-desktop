@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"wa-desktop/internal/store"
 )
 
 // Handler serves cached media files, thumbnails, avatars, and raw binary uploads
@@ -178,7 +179,12 @@ func (m *Manager) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	msg, err := backend.SendMediaFile(r.Context(), chatID, tmpPath, header.Filename, caption, replyToID)
+	var msg store.Message
+	if r.FormValue("kind") == "voice" {
+		msg, err = backend.SendVoice(r.Context(), chatID, tmpPath, replyToID)
+	} else {
+		msg, err = backend.SendMediaFile(r.Context(), chatID, tmpPath, header.Filename, caption, replyToID)
+	}
 	if err != nil {
 		log.Printf("media: upload send failed: %v", err)
 		http.Error(w, err.Error(), http.StatusBadGateway)

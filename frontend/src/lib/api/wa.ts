@@ -21,6 +21,9 @@ import {
   OpenMediaFile,
   PickAndSendFile,
   PickAttachmentPath,
+  PickAndSendSticker,
+  ListFavoriteStickers,
+  SendFavoriteSticker,
   PickAndSetGroupPhoto,
   PickCustomAvatar,
   Reconnect,
@@ -226,6 +229,9 @@ export function openMediaFile(chatId: string, messageId: string): Promise<void> 
   return OpenMediaFile(chatId, messageId)
 }
 
+export const listFavoriteStickers = ListFavoriteStickers
+export const sendFavoriteSticker = SendFavoriteSticker
+export const pickAndSendSticker = PickAndSendSticker
 export const pickAttachmentPath = PickAttachmentPath
 
 export function pickAndSendFile(
@@ -259,6 +265,7 @@ export async function uploadMediaFile(
   file: File,
   caption = '',
   replyToId = '',
+  kind?: 'voice',
 ): Promise<store.Message> {
   // Materialize into an in-memory Blob so WebView2's WebResourceRequested handler
   // always receives the full body for disk-backed drag-and-drop File objects.
@@ -272,6 +279,7 @@ export async function uploadMediaFile(
   form.append('chatId', chatId)
   form.append('caption', caption)
   form.append('replyToId', replyToId)
+  if (kind) form.append('kind', kind)
   form.append('file', blob, file.name || 'attachment')
 
   const res = await fetch('/media/upload', {

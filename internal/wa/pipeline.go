@@ -160,6 +160,11 @@ func (m *Manager) stopHistory() {
 
 func (m *Manager) processHistorySync(ctx context.Context, cli *whatsmeow.Client, evt *events.HistorySync) error {
 	data := evt.Data
+	for _, sticker := range data.GetFavoriteStickers() {
+		if err := m.saveFavorite(ctx, sticker.GetFileSHA256(), sticker); err != nil {
+			return err
+		}
+	}
 	contacts := make([]store.Contact, 0, len(data.GetPushnames()))
 	for _, pn := range data.GetPushnames() {
 		parsed, err := types.ParseJID(pn.GetID())

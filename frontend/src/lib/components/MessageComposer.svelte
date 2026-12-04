@@ -1,9 +1,91 @@
 <script lang="ts">
-  import { sendTyping } from '../api/wa'
+  import Recorder from 'opus-recorder'
+  import encoderPath from 'opus-recorder/dist/encoderWorker.min.js?url'
+  import { onDestroy, tick } from 'svelte'
+  import { listFavoriteStickers, sendTyping, uploadMediaFile } from '../api/wa'
   import { chatsStore } from '../stores/chats.svelte'
   import { connection } from '../stores/connection.svelte'
   import { replyAuthorFallback, senderColor } from '../utils/format'
 
+  let failedPreviews = $state<Record<string, boolean>>({})
+  let previewAttempts = $state<Record<string, number>>({})
+  let voiceState = $state<'idle' | 'starting' | 'recording' | 'finishing' | 'ready'>('idle')
+  let recorder: Recorder | null = null
+  let voiceFile: File | null = null
+  let recordingChat: string | null = null
+  let voiceSeconds = $state(0)
+  let voiceTimer: ReturnType<typeof setInterval> | undefined
+
+  function discardVoice() {
+    const previous = recorder
+    const opening = voiceState === 'starting'
+    recorder = null
+    clearInterval(voiceTimer)
+    voiceFile = null
+    recordingChat = null
+    voiceState = 'idle'
+    if (!opening) previous?.close()
+  }
+
+  onDestroy(discardVoice)
+
+  async function startVoice() {
+    if (voiceState !== 'idle') return
+    recordingChat = chatsStore.activeChatId
+    voiceState = 'starting'
+    voiceSeconds = 0
+    chatsStore.sendError = null
+    let current: Recorder | null = null
+    try {
+      current = new Recorder({ encoderPath, encoderApplication: 2048, encoderBitRate: 24000 })
+      recorder = current
+      current.ondataavailable = bytes => {
+        if (!current || current !== recorder) return
+        voiceFile = new File([bytes], 'voice.ogg', { type: 'audio/ogg' })
+        voiceState = 'ready'
+        recorder = null
+        current.close()
+        void sendVoice()
+      }
+      await current.start()
+      if (current !== recorder) { current.close(); return }
+      voiceState = 'recording'
+      const started = Date.now()
+      voiceTimer = setInterval(() => voiceSeconds = Math.floor((Date.now() - started) / 1000), 250)
+    } catch (err) {
+      current?.close()
+      if (current !== recorder) return
+      chatsStore.sendError = 'Could not start microphone: ' + String(err)
+      discardVoice()
+    }
+  }
+
+  async function sendVoice() {
+    if (voiceState === 'recording') {
+      voiceState = 'finishing'
+      clearInterval(voiceTimer)
+      recorder?.stop()
+      return
+    }
+    const chatId = recordingChat
+    if (!voiceFile || !chatId || chatId !== chatsStore.activeChatId || submitting) return
+    const reply = chatsStore.replyTo
+    submitting = true
+    chatsStore.sendError = null
+    try {
+      await uploadMediaFile(chatId, voiceFile, '', reply?.id ?? '', 'voice')
+      if (chatId === chatsStore.activeChatId && chatsStore.replyTo === reply) chatsStore.setReplyTo(null)
+      discardVoice()
+    } catch (err) {
+      if (chatId === chatsStore.activeChatId) chatsStore.sendError = String(err)
+    } finally {
+      submitting = false
+      await tick()
+      if (chatId === chatsStore.activeChatId) textareaEl?.focus()
+    }
+  }
+
+  let favorites = $state<Promise<string[]> | null>(null)
   let text = $state('')
   let textareaEl = $state<HTMLTextAreaElement | null>(null)
   let previewUrl = $state<string | null>(null)
@@ -73,7 +155,7 @@
   }
 
   async function submit(): Promise<void> {
-    if (!canSend) return
+    if (!canSend || voiceState !== 'idle') return
     const payload = text
     const chatId = chatsStore.activeChatId
     const hasFile = chatsStore.pendingAttachment !== null
@@ -89,6 +171,10 @@
       }
     } finally {
       submitting = false
+      await tick()
+      if (chatsStore.activeChatId === chatId && document.activeElement === document.body) {
+        textareaEl?.focus()
+      }
     }
   }
 
@@ -144,6 +230,7 @@
   $effect(() => {
     const current = chatsStore.activeChatId
     if (prevChatId && prevChatId !== current) {
+      discardVoice()
       stopTyping(prevChatId)
     }
     prevChatId = current
@@ -209,16 +296,54 @@
     </div>
   {/if}
 
+  {#if favorites}
+    <section class="favorites" aria-label="Favorite stickers">
+      <strong>Favorite stickers</strong>
+      <button type="button" onclick={() => { favorites = null; void chatsStore.sendSticker() }}>Choose WebP file?</button>
+      <button type="button" aria-label="Close stickers" onclick={() => favorites = null}>?</button>
+      <div class="sticker-grid">
+        {#await favorites}
+          <span>Loading favorites?</span>
+        {:then ids}
+          {#each ids as id}
+            {#if failedPreviews[id]}
+              <button type="button" onclick={() => {
+                previewAttempts[id] = (previewAttempts[id] ?? 0) + 1
+                failedPreviews[id] = false
+              }}>Retry preview</button>
+            {:else}
+              <button type="button" aria-label="Send favorite sticker" onclick={() => { favorites = null; void chatsStore.sendSticker(id) }}>
+                <img loading="lazy" src={'/media/favorite?id=' + encodeURIComponent(id) + '&attempt=' + (previewAttempts[id] ?? 0)}
+                  alt="Sticker" onerror={() => failedPreviews[id] = true} />
+              </button>
+            {/if}
+          {:else}
+            <span>No favorite stickers synced.</span>
+          {/each}
+        {:catch}
+          <button type="button" onclick={() => favorites = listFavoriteStickers()}>Couldn?t load favorites. Retry</button>
+        {/await}
+      </div>
+    </section>
+  {/if}
   <div class="composer">
     <button
       type="button"
       class="attach-btn"
       title="Attach image or file"
       aria-label="Attach image or file"
-      disabled={submitting || !online || chatsStore.uploadingMedia || chatsStore.activeChatId === null}
+      disabled={voiceState !== 'idle' || submitting || !online || chatsStore.uploadingMedia || chatsStore.activeChatId === null}
       onclick={async () => { if (await chatsStore.pickAttachment()) await submit() }}
     >
       📎
+    </button>
+
+    <button type="button" class="attach-btn" title="Send a sticker" aria-label="Send a sticker"
+      disabled={voiceState !== 'idle' || submitting || !online || chatsStore.uploadingMedia || !chatsStore.activeChatId}
+      aria-expanded={favorites !== null} onclick={() => favorites = favorites ? null : listFavoriteStickers()}>
+      <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+        <path d="M14 21H6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v8l-7 7Zm0 0v-4a3 3 0 0 1 3-3h4"/>
+      </svg>
     </button>
 
     <textarea
@@ -236,12 +361,26 @@
         : 'Waiting for connection…'}
     ></textarea>
 
+    {#if voiceState !== 'idle'}
+      <span>{voiceState === 'starting' ? 'Opening mic?' : voiceState === 'ready' ? 'Voice message ready' : 'Recording'} {Math.floor(voiceSeconds / 60)}:{String(voiceSeconds % 60).padStart(2, '0')}</span>
+    {/if}
+    <button type="button" class="attach-btn"
+      title={voiceState === 'idle' ? 'Record voice message' : 'Discard recording'}
+      aria-label={voiceState === 'idle' ? 'Record voice message' : 'Discard recording'}
+      disabled={submitting || chatsStore.uploadingMedia || (voiceState === 'idle' && (!online || !chatsStore.activeChatId))}
+      onclick={() => voiceState === 'idle' ? void startVoice() : discardVoice()}>
+      {#if voiceState === 'idle'}
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5m-4 0h8"/>
+        </svg>
+      {:else}?{/if}
+    </button>
     <button
       type="button"
       class="send-btn"
-      disabled={!canSend}
+      disabled={voiceState === 'idle' ? !canSend : submitting || !online || !['recording','ready'].includes(voiceState)}
       aria-label="Send message"
-      onclick={() => void submit()}
+      onclick={() => voiceState === 'idle' ? void submit() : void sendVoice()}
     >
       {chatsStore.uploadingMedia ? 'Sending…' : 'Send'}
     </button>
@@ -249,6 +388,12 @@
 </div>
 
 <style>
+  .favorites { padding: 10px; }
+  .favorites strong { margin-right: 12px; }
+  .favorites button { color: inherit; background: transparent; border: 0; cursor: pointer; }
+  .sticker-grid { display: flex; flex-wrap: wrap; gap: 6px; max-height: 220px; overflow: auto; padding-top: 8px; }
+  .sticker-grid img { width: 64px; height: 64px; object-fit: contain; }
+
   .composer-wrap {
     flex-shrink: 0;
     background-color: var(--bg-panel);

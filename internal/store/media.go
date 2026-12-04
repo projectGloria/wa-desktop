@@ -16,10 +16,10 @@ type MediaWithType struct {
 // GetMedia loads a media record and its parent message type, or nil if not found.
 func (s *Store) GetMedia(ctx context.Context, chatID, messageID string) (*MediaWithType, error) {
 	var (
-		out      MediaWithType
-		isPTT    int
-		isAnim   int
-		msgType  sql.NullString
+		out     MediaWithType
+		isPTT   int
+		isAnim  int
+		msgType sql.NullString
 	)
 	err := s.db.QueryRowContext(ctx, `
 SELECT
@@ -112,4 +112,27 @@ WHERE chat_id = ? AND message_id = ?;
 		return fmt.Errorf("mark media evicted: %w", err)
 	}
 	return nil
+}
+
+// CachedMediaPaths returns local copies of the same decrypted attachment.
+func (s *Store) CachedMediaPaths(ctx context.Context, hash []byte) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT path FROM media WHERE file_sha256=? AND status='ready' AND path<>''", hash)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		paths = append(paths, path)
+	}
+	return paths, rows.Err()
+}
+
+func (s *Store) UpdateFavoritePayload(ctx context.Context, id string, payload []byte) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE favorite_stickers SET payload=? WHERE id=?", payload, id)
+	return err
 }

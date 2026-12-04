@@ -14,7 +14,8 @@
   let media = $derived(message.media)
   let status = $derived(media?.status ?? 'pending')
   let errMsg = $derived(chatsStore.mediaErrors[`${message.chatId}:${message.id}`] ?? '')
-  let fileUrl = $derived(mediaFileUrl(message.chatId, message.id, message.type === 'sticker'))
+  let loopingAnimation = $derived(message.type === 'video' && media?.isAnimated === true)
+  let fileUrl = $derived(mediaFileUrl(message.chatId, message.id, message.type === 'sticker' || loopingAnimation))
   let thumbUrl = $derived(media?.hasThumb ? mediaThumbUrl(message.chatId, message.id) : '')
 
   function formatBytes(bytes: number): string {
@@ -113,6 +114,17 @@
           {/if}
         </button>
       </div>
+    {/if}
+  </div>
+{:else if loopingAnimation}
+  <div class="sticker-box">
+    {#if status === 'error'}
+      <button type="button" class="action-pill" onclick={triggerDownload}>Retry animation</button>
+    {:else}
+      <video class="sticker-img" src={fileUrl} autoplay muted loop playsinline
+        aria-label="Animated GIF" onloadedmetadata={() => onMediaLoaded?.()}>
+        <track kind="captions" />
+      </video>
     {/if}
   </div>
 {:else if message.type === 'video'}

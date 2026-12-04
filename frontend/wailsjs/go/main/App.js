@@ -74,6 +74,10 @@ export function IsWindowMaximised() {
   return window['go']['main']['App']['IsWindowMaximised']();
 }
 
+export function ListFavoriteStickers() {
+  return window['go']['main']['App']['ListFavoriteStickers']();
+}
+
 export function Logout() {
   return window['go']['main']['App']['Logout']();
 }
@@ -88,6 +92,10 @@ export function OpenMediaFile(arg1, arg2) {
 
 export function PickAndSendFile(arg1, arg2, arg3) {
   return window['go']['main']['App']['PickAndSendFile'](arg1, arg2, arg3);
+}
+
+export function PickAndSendSticker(arg1, arg2) {
+  return window['go']['main']['App']['PickAndSendSticker'](arg1, arg2);
 }
 
 export function PickAndSetGroupPhoto(arg1) {
@@ -128,6 +136,10 @@ export function SearchChats(arg1, arg2) {
 
 export function SearchMessages(arg1, arg2, arg3) {
   return window['go']['main']['App']['SearchMessages'](arg1, arg2, arg3);
+}
+
+export function SendFavoriteSticker(arg1, arg2, arg3) {
+  return window['go']['main']['App']['SendFavoriteSticker'](arg1, arg2, arg3);
 }
 
 export function SendLocalFile(arg1, arg2, arg3, arg4) {

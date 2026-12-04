@@ -28,6 +28,10 @@ func (f *fakeBackend) GetProfilePictureURL(_ context.Context, _ string) (string,
 	return "", nil
 }
 
+func (f *fakeBackend) SendVoice(_ context.Context, _, _, _ string) (store.Message, error) {
+	return store.Message{}, nil
+}
+
 func (f *fakeBackend) SendMediaFile(_ context.Context, _, _, _, _, _ string) (store.Message, error) {
 	return store.Message{}, nil
 }

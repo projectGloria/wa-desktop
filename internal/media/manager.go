@@ -51,6 +51,7 @@ type CacheStats struct {
 type Backend interface {
 	DownloadMediaToFile(ctx context.Context, msgType string, rec store.MediaRecord, dst *os.File) error
 	GetProfilePictureURL(ctx context.Context, jid string) (string, error)
+	SendVoice(ctx context.Context, chatID, path, replyToID string) (store.Message, error)
 	SendMediaFile(ctx context.Context, chatID, filePath, origName, caption, replyToID string) (store.Message, error)
 }
 
@@ -101,12 +102,12 @@ func NewManager(baseDir string, st *store.Store, maxBytes int64, onEvent func(Me
 		avatarDir:       avatarDir,
 		customAvatarDir: customAvatarDir,
 		maxBytes:        maxBytes,
-		store:     st,
-		onEvent:   onEvent,
-		httpCli:   &http.Client{Timeout: 15 * time.Second},
-		inFlight:  make(map[string]*inFlightCall),
-		avatarNeg: make(map[string]time.Time),
-		avatarSem: make(chan struct{}, maxAvatarConcurrency),
+		store:           st,
+		onEvent:         onEvent,
+		httpCli:         &http.Client{Timeout: 15 * time.Second},
+		inFlight:        make(map[string]*inFlightCall),
+		avatarNeg:       make(map[string]time.Time),
+		avatarSem:       make(chan struct{}, maxAvatarConcurrency),
 	}, nil
 }
 

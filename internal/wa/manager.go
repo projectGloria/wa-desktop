@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -68,17 +69,21 @@ type Callbacks struct {
 
 // Manager owns the whatsmeow client and its SQLite session store.
 type Manager struct {
-	mu              sync.Mutex
-	statusMu        sync.Mutex
-	offlineComplete bool
-	historyPending  int
-	historyTail     chan struct{}
-	historyCtx      context.Context
-	cancelHistory   context.CancelFunc
-	container       *sqlstore.Container
-	client          *whatsmeow.Client
-	cache           *store.Store
-	cb              Callbacks
+	favoriteRefreshMu sync.Mutex
+	favoriteWaiters   map[string]chan *waE2E.StickerMessage
+	favoriteSyncMu    sync.Mutex
+	favoritesSynced   *whatsmeow.Client
+	mu                sync.Mutex
+	statusMu          sync.Mutex
+	offlineComplete   bool
+	historyPending    int
+	historyTail       chan struct{}
+	historyCtx        context.Context
+	cancelHistory     context.CancelFunc
+	container         *sqlstore.Container
+	client            *whatsmeow.Client
+	cache             *store.Store
+	cb                Callbacks
 
 	status   Status
 	lastQR   QREvent
@@ -180,6 +185,7 @@ func (m *Manager) initClient(ctx context.Context) error {
 	cliLog := waLog.Stdout("WA", "WARN", false)
 	cli := whatsmeow.NewClient(device, cliLog)
 	cli.ManualHistorySyncDownload = true
+	cli.EmitAppStateEventsOnFullSync = true
 	cli.BackgroundEventCtx = ctx
 	cli.AddEventHandler(m.handleEvent)
 
@@ -192,6 +198,10 @@ func (m *Manager) initClient(ctx context.Context) error {
 
 func (m *Manager) handleEvent(evt any) {
 	switch e := evt.(type) {
+	case *events.AppState:
+		if err := m.applyFavoriteAction(context.Background(), e); err != nil {
+			log.Printf("wa: save favorite sticker: %v", err)
+		}
 	case *events.Connected:
 		m.mu.Lock()
 		phone, pushName := m.currentIdentityLocked()
@@ -279,6 +289,12 @@ func (m *Manager) handleEvent(evt any) {
 		})
 
 	case *events.Message:
+		if e.Info.IsFromMe && e.Info.Sender.Device == 0 {
+			response := e.Message.GetProtocolMessage().GetPeerDataOperationRequestResponseMessage()
+			if response != nil && response.GetPeerDataOperationRequestType() == waE2E.PeerDataOperationRequestType_UPLOAD_STICKER {
+				m.handleStickerRefresh(response)
+			}
+		}
 		if notif := e.Message.GetProtocolMessage().GetHistorySyncNotification(); e.Info.IsFromMe && notif != nil {
 			m.queueHistoryDownload(notif)
 		} else {
