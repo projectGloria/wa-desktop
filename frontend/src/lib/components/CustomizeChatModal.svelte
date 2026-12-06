@@ -71,6 +71,15 @@
   }
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (liveChat && e.key === 'Escape') {
+      e.preventDefault()
+      onClose()
+    }
+  }}
+/>
+
 {#if liveChat}
   {@const label = displayChatName(liveChat.name, liveChat.id)}
   <div class="backdrop" role="presentation" onclick={onClose}>

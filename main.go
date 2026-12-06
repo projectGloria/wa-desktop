@@ -55,6 +55,11 @@ func main() {
 		startState = options.Maximised
 	}
 
+	winTheme := windows.Dark
+	if prefs.Theme == "light" || prefs.Theme == "claude-light" {
+		winTheme = windows.Light
+	}
+
 	app := NewApp(prefsStore, appIconPNG, startHidden)
 
 	err := wails.Run(&options.App{
@@ -94,7 +99,7 @@ func main() {
 			app,
 		},
 		Windows: &windows.Options{
-			Theme: windows.Dark,
+			Theme: winTheme,
 		},
 	})
 	if err != nil {

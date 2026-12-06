@@ -74,23 +74,6 @@ obj/
 *.pdb
 *.cache
 
-# Wails / Go build output
-build/bin/
-frontend/dist/*
-!frontend/dist/gitkeep
-
-# Local databases, WhatsApp session data, and media cache
-*.db
-*.db-wal
-*.db-shm
-*.sqlite
-*.sqlite3
-*.sqlite-wal
-*.sqlite-shm
-data/
-session/
-media-cache/
-
 # C / C++ / CMake
 cmake-build-*/
 CMakeFiles/
@@ -116,3 +99,18 @@ local.properties
 # Test and coverage output
 coverage/
 .nyc_output/
+
+# --- Repo-specific (kept by Brain) ---
+build/bin/
+frontend/dist/*
+!frontend/dist/gitkeep
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+data/
+session/
+media-cache/

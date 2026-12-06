@@ -1,23 +1,29 @@
-import { EventsOff, EventsOn } from '../../../wailsjs/runtime/runtime'
+import { EventsOn } from '../../../wailsjs/runtime/runtime'
 import {
   ClearCustomAvatar,
   ClearMediaCache,
   DeleteMessage,
   DownloadMedia,
+  FetchLinkPreview,
+  ForwardMessage,
   GetCacheStats,
   GetChat,
   GetChats,
   GetConnectionStatus,
   GetContact,
+  GetContactInfo,
   GetCurrentQR,
   GetGroupInfo,
   GetMediaCacheStats,
+  GetMessageInfo,
   GetMessages,
   GetSelfIDs,
   GetSelfJID,
   GetSettings,
+  ListChatMedia,
   Logout,
   MarkChatRead,
+  OpenExternalURL,
   OpenMediaFile,
   PickAndSendFile,
   PickAttachmentPath,
@@ -148,6 +154,8 @@ export async function getConnectionStatus(): Promise<ConnectionStatus> {
   const raw = await GetConnectionStatus()
   return {
     state: normalizeState(raw.state),
+    syncing: raw.syncing,
+    syncError: raw.syncError,
     phone: raw.phone,
     pushName: raw.pushName,
     error: raw.error,
@@ -252,8 +260,7 @@ export function sendLocalFile(
 }
 
 export function onFileDropEvent(handler: (evt: DroppedFilePayload) => void): () => void {
-  EventsOn(EVENT_FILEDROP, handler)
-  return () => EventsOff(EVENT_FILEDROP)
+  return EventsOn(EVENT_FILEDROP, handler)
 }
 
 export function getMediaCacheStats(): Promise<media.CacheStats> {
@@ -312,56 +319,53 @@ export function avatarUrl(jid: string, version = 0, full = false): string {
 }
 
 export function onMediaEvent(handler: (evt: MediaEventPayload) => void): () => void {
-  EventsOn(EVENT_MEDIA, handler)
-  return () => EventsOff(EVENT_MEDIA)
+  return EventsOn(EVENT_MEDIA, handler)
 }
 
 export function onBackendReady(handler: () => void): () => void {
-  EventsOn(EVENT_READY, handler)
-  return () => EventsOff(EVENT_READY)
+  return EventsOn(EVENT_READY, handler)
 }
 
 export function onMessageEvent(handler: (evt: { chatId: string; messageId: string }) => void): () => void {
-  EventsOn(EVENT_MESSAGE, handler)
-  return () => EventsOff(EVENT_MESSAGE)
+  return EventsOn(EVENT_MESSAGE, handler)
 }
 
 export function onReceiptEvent(handler: (evt: ReceiptEventPayload) => void): () => void {
-  EventsOn(EVENT_RECEIPT, handler)
-  return () => EventsOff(EVENT_RECEIPT)
+  return EventsOn(EVENT_RECEIPT, handler)
 }
 
 export function onTypingEvent(handler: (evt: TypingEventPayload) => void): () => void {
-  EventsOn(EVENT_TYPING, handler)
-  return () => EventsOff(EVENT_TYPING)
+  return EventsOn(EVENT_TYPING, handler)
 }
 
 export function onSyncEvent(handler: (evt: SyncEventPayload) => void): () => void {
-  EventsOn(EVENT_SYNC, handler)
-  return () => EventsOff(EVENT_SYNC)
+  return EventsOn(EVENT_SYNC, handler)
 }
 
 export function onContactEvent(handler: (evt: { jid: string }) => void): () => void {
-  EventsOn(EVENT_CONTACT, handler)
-  return () => EventsOff(EVENT_CONTACT)
+  return EventsOn(EVENT_CONTACT, handler)
 }
 
 export function onConnectionStatus(
   handler: (status: ConnectionStatus) => void,
 ): () => void {
-  EventsOn(EVENT_STATUS, (raw: { state?: string; phone?: string; pushName?: string; error?: string }) => {
-    handler({
-      state: normalizeState(raw?.state ?? 'offline'),
-      phone: raw?.phone,
-      pushName: raw?.pushName,
-      error: raw?.error,
-    })
-  })
-  return () => EventsOff(EVENT_STATUS)
+  return EventsOn(
+    EVENT_STATUS,
+    (raw: { state?: string; syncing?: boolean; syncError?: string; phone?: string; pushName?: string; error?: string }) => {
+      handler({
+        state: normalizeState(raw?.state ?? 'offline'),
+        syncing: raw?.syncing,
+        syncError: raw?.syncError,
+        phone: raw?.phone,
+        pushName: raw?.pushName,
+        error: raw?.error,
+      })
+    },
+  )
 }
 
 export function onQREvent(handler: (qr: QRPayload) => void): () => void {
-  EventsOn(EVENT_QR, (raw: { event?: string; svg?: string; timeoutSec?: number; error?: string }) => {
+  return EventsOn(EVENT_QR, (raw: { event?: string; svg?: string; timeoutSec?: number; error?: string }) => {
     handler({
       event: normalizeQREvent(raw?.event ?? 'idle'),
       svg: raw?.svg,
@@ -369,7 +373,6 @@ export function onQREvent(handler: (qr: QRPayload) => void): () => void {
       error: raw?.error,
     })
   })
-  return () => EventsOff(EVENT_QR)
 }
 
 export function setActiveChat(chatId: string): Promise<void> {
@@ -377,12 +380,11 @@ export function setActiveChat(chatId: string): Promise<void> {
 }
 
 export function onOpenChatEvent(handler: (chatId: string) => void): () => void {
-  EventsOn(EVENT_OPEN_CHAT, (chatId: string) => {
+  return EventsOn(EVENT_OPEN_CHAT, (chatId: string) => {
     if (typeof chatId === 'string' && chatId) {
       handler(chatId)
     }
   })
-  return () => EventsOff(EVENT_OPEN_CHAT)
 }
 
 export interface ReactionEventPayload {
@@ -393,13 +395,17 @@ export interface ReactionEventPayload {
 }
 
 export function onReactionEvent(handler: (evt: ReactionEventPayload) => void): () => void {
-  EventsOn(EVENT_REACTION, handler)
-  return () => EventsOff(EVENT_REACTION)
+  return EventsOn(EVENT_REACTION, handler)
 }
 
 export function onChatUpdateEvent(handler: (evt: { chatId: string }) => void): () => void {
-  EventsOn(EVENT_CHAT_UPDATE, handler)
-  return () => EventsOff(EVENT_CHAT_UPDATE)
+  return EventsOn(EVENT_CHAT_UPDATE, handler)
+}
+
+export function onSettingsChanged(handler: (settings: main.AppSettings) => void): () => void {
+  return EventsOn('wa:settings-changed', (raw: main.AppSettings) => {
+    if (raw) handler(raw)
+  })
 }
 
 export function getSelfJID(): Promise<string> {
@@ -485,4 +491,37 @@ export function pickAndSetGroupPhoto(chatId: string): Promise<boolean> {
 
 export function removeGroupPhoto(chatId: string): Promise<void> {
   return RemoveGroupPhoto(chatId)
+}
+
+export function fetchLinkPreview(rawURL: string): Promise<store.LinkPreview | null> {
+  return FetchLinkPreview(rawURL)
+}
+
+export function openExternalURL(rawURL: string): Promise<void> {
+  return OpenExternalURL(rawURL)
+}
+
+export function linkThumbUrl(rawURL: string): string {
+  const q = new URLSearchParams({ url: rawURL })
+  return `/media/link-thumb?${q.toString()}`
+}
+
+export function getMessageInfo(chatId: string, messageId: string): Promise<store.MessageInfo | null> {
+  return GetMessageInfo(chatId, messageId)
+}
+
+export function forwardMessage(
+  fromChatId: string,
+  messageId: string,
+  toChatIds: string[],
+): Promise<void> {
+  return ForwardMessage(fromChatId, messageId, toChatIds)
+}
+
+export function getContactInfo(chatId: string): Promise<wa.ContactInfo | null> {
+  return GetContactInfo(chatId)
+}
+
+export function listChatMedia(chatId: string, kind: 'media' | 'docs' | 'links', limit = 60): Promise<store.Message[]> {
+  return ListChatMedia(chatId, kind, limit)
 }

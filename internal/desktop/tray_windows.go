@@ -233,6 +233,8 @@ func (t *Tray) Close() {
 		return
 	}
 	if t.hwnd != 0 {
+		const wmCancelMode = 0x001F
+		_, _, _ = procPostMessageW.Call(t.hwnd, wmCancelMode, 0, 0)
 		_, _, _ = procPostMessageW.Call(t.hwnd, wmAppQuitLoop, 0, 0)
 	}
 	<-t.done
@@ -426,7 +428,7 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		switch message {
 		case wmAppTray:
 			switch uint32(lParam & 0xFFFF) {
-			case wmLButtonUp, wmLButtonDblClk:
+			case wmLButtonUp:
 				if t.cb.OnToggleWindow != nil {
 					go t.cb.OnToggleWindow()
 				}
@@ -520,7 +522,9 @@ func rgbaToHICON(img *image.RGBA) (uintptr, error) {
 		dst[off+3] = img.Pix[off+3]
 	}
 
-	hMask, _, maskErr := procCreateBitmap.Call(uintptr(w), uintptr(h), 1, 1, 0)
+	maskStride := ((w + 31) / 32) * 4
+	maskBytes := make([]byte, maskStride*h)
+	hMask, _, maskErr := procCreateBitmap.Call(uintptr(w), uintptr(h), 1, 1, uintptr(unsafe.Pointer(&maskBytes[0])))
 	if hMask == 0 {
 		return 0, fmt.Errorf("CreateBitmap: %w", maskErr)
 	}

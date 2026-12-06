@@ -27,7 +27,7 @@ type favoriteMedia interface {
 }
 
 func (m *Manager) saveFavorite(ctx context.Context, hash []byte, s favoriteMedia) error {
-	if len(hash) != 32 || s.GetIsLottie() {
+	if m.cache == nil || len(hash) != 32 || s.GetIsLottie() {
 		return nil
 	}
 	msg := &waE2E.StickerMessage{URL: proto.String(s.GetURL()), DirectPath: proto.String(s.GetDirectPath()), MediaKey: s.GetMediaKey(), FileSHA256: hash, FileEncSHA256: s.GetFileEncSHA256(), FileLength: proto.Uint64(s.GetFileLength()), Mimetype: proto.String(s.GetMimetype())}
@@ -56,12 +56,18 @@ func (m *Manager) applyFavoriteAction(ctx context.Context, e *events.AppState) e
 	if len(hash) != 32 {
 		return nil
 	}
+	if m.cache == nil {
+		return nil
+	}
 	if !action.GetIsFavorite() {
 		return m.cache.SetFavoriteSticker(ctx, hex.EncodeToString(hash), nil)
 	}
 	return m.saveFavorite(ctx, hash, action)
 }
 func (m *Manager) ListFavoriteStickers(ctx context.Context) ([]string, error) {
+	if m.cache == nil {
+		return nil, errors.New("cache unavailable")
+	}
 	m.favoriteSyncMu.Lock()
 	defer m.favoriteSyncMu.Unlock()
 	m.mu.Lock()
@@ -82,6 +88,9 @@ func (m *Manager) ListFavoriteStickers(ctx context.Context) ([]string, error) {
 	return m.cache.FavoriteStickerIDs(ctx)
 }
 func (m *Manager) FavoriteStickerData(ctx context.Context, id string) ([]byte, error) {
+	if m.cache == nil {
+		return nil, errors.New("cache unavailable")
+	}
 	data, err := m.cache.FavoriteSticker(ctx, id)
 	if err != nil {
 		return nil, err
@@ -166,6 +175,9 @@ func (m *Manager) refreshFavorite(ctx context.Context, cli *whatsmeow.Client, ol
 		payload, err := proto.Marshal(sticker)
 		if err != nil {
 			return nil, err
+		}
+		if m.cache == nil {
+			return nil, errors.New("cache unavailable")
 		}
 		return data, m.cache.UpdateFavoritePayload(ctx, id, payload)
 	}

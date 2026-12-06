@@ -3,6 +3,7 @@ package wa
 import (
 	"context"
 	"log"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -43,15 +44,18 @@ type SyncEvent struct {
 }
 
 func (m *Manager) handleMessage(evt *events.Message) {
-	if m.cache == nil {
+	if m.cache == nil || evt == nil || shouldIgnoreChat(evt.Info.Chat) {
 		return
 	}
 	ctx := context.Background()
 
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+
 	if evt.Info.PushName != "" && !evt.Info.IsFromMe {
-		senderJID := canonicalJID(evt.Info.Sender)
-		if senderJID != "" {
-			if err := m.cache.UpdatePushName(ctx, senderJID, evt.Info.PushName); err != nil {
+		for _, id := range m.chatIDCandidatesWithAlt(ctx, cli, evt.Info.Sender, evt.Info.SenderAlt) {
+			if err := m.cache.UpdatePushName(ctx, id, evt.Info.PushName); err != nil {
 				log.Printf("wa: update push name from message failed: %v", err)
 			}
 		}
@@ -72,9 +76,31 @@ func (m *Manager) handleMessage(evt *events.Message) {
 	if !ok {
 		return
 	}
+	var altChat types.JID
+	if !evt.Info.IsGroup {
+		if evt.Info.IsFromMe {
+			altChat = evt.Info.RecipientAlt
+		} else {
+			altChat = evt.Info.SenderAlt
+		}
+	}
+	resolvedChatID := m.resolveCanonicalChatID(ctx, cli, evt.Info.Chat, altChat)
+	if resolvedChatID != "" && resolvedChatID != msg.ChatID {
+		msg.ChatID = resolvedChatID
+		if media != nil {
+			media.ChatID = resolvedChatID
+		}
+	}
 	if media != nil && len(thumb) > 0 && m.cb.SaveThumbnail != nil {
-		if tp, err := m.cb.SaveThumbnail(msg.ChatID, msg.ID, thumb); err == nil {
+		if tp, err := m.cb.SaveThumbnail(msg.ChatID, msg.ID, thumb); err != nil {
+			log.Printf("wa: save thumbnail failed (chat=%s id=%s): %v", msg.ChatID, msg.ID, err)
+		} else {
 			media.ThumbPath = tp
+		}
+	}
+	if msg.ReplyToID != "" && m.cb.SaveThumbnail != nil {
+		if qThumb := extractMessageQuotedThumb(evt.Message); len(qThumb) > 0 {
+			_, _ = m.cb.SaveThumbnail(msg.ChatID, "quote:"+msg.ID, qThumb)
 		}
 	}
 
@@ -159,6 +185,9 @@ func (m *Manager) stopHistory() {
 }
 
 func (m *Manager) processHistorySync(ctx context.Context, cli *whatsmeow.Client, evt *events.HistorySync) error {
+	if m.cache == nil || evt == nil || evt.Data == nil {
+		return nil
+	}
 	data := evt.Data
 	for _, sticker := range data.GetFavoriteStickers() {
 		if err := m.saveFavorite(ctx, sticker.GetFileSHA256(), sticker); err != nil {
@@ -183,6 +212,7 @@ func (m *Manager) processHistorySync(ctx context.Context, cli *whatsmeow.Client,
 	chats := make([]store.Chat, 0, len(convs))
 	messages := make([]store.Message, 0, len(convs)*8)
 	var mediaRows []store.MediaRecord
+	var reactionRows []store.HistoryReaction
 
 	for _, conv := range convs {
 		chatJID, err := types.ParseJID(conv.GetID())
@@ -190,7 +220,10 @@ func (m *Manager) processHistorySync(ctx context.Context, cli *whatsmeow.Client,
 			continue
 		}
 
-		chatID := canonicalJID(chatJID)
+		chatID := m.resolveCanonicalChatID(ctx, cli, chatJID, types.EmptyJID)
+		if chatID == "" {
+			chatID = canonicalJID(chatJID)
+		}
 		name := conv.GetName()
 		if name == "" {
 			name = conv.GetDisplayName()
@@ -202,10 +235,11 @@ func (m *Manager) processHistorySync(ctx context.Context, cli *whatsmeow.Client,
 			UnreadCount:   int(conv.GetUnreadCount()),
 			LastMessageTS: int64(conv.GetConversationTimestamp()),
 			Archived:      conv.GetArchived(),
-			Pinned:        int(conv.GetPinned()),
-			MuteUntil:     int64(conv.GetMuteEndTime()),
+			Pinned:        int64(conv.GetPinned()),
+			MuteUntil:     normalizeMuteEndTime(conv.GetMuteEndTime()),
 		}
 
+		var latestMsgTS int64
 		for _, hMsg := range conv.GetMessages() {
 			webMsg := hMsg.GetMessage()
 			if webMsg == nil {
@@ -215,23 +249,57 @@ func (m *Manager) processHistorySync(ctx context.Context, cli *whatsmeow.Client,
 			if err != nil {
 				continue
 			}
+			for _, rxn := range webMsg.GetReactions() {
+				rk := rxn.GetKey()
+				if rk == nil || rxn.GetText() == "" {
+					continue
+				}
+				sender := canonicalJID(chatJID)
+				if rk.GetFromMe() {
+					if self := m.SelfJID(); self != "" {
+						sender = self
+					}
+				} else if p := rk.GetParticipant(); p != "" {
+					if pj, pErr := types.ParseJID(p); pErr == nil {
+						sender = canonicalJID(pj)
+					}
+				}
+				if sender != "" {
+					reactionRows = append(reactionRows, store.HistoryReaction{
+						ChatID:    chatID,
+						MessageID: webMsg.GetKey().GetID(),
+						SenderJID: sender,
+						Emoji:     rxn.GetText(),
+						Timestamp: rxn.GetSenderTimestampMS() / 1000,
+					})
+				}
+			}
 			msg, media, thumb, preview, ok := parseMessageEvent(parsedEvt)
 			if !ok {
 				continue
 			}
+			msg.ChatID = chatID
+			if media != nil {
+				media.ChatID = chatID
+			}
 			messages = append(messages, msg)
 			if media != nil {
 				if len(thumb) > 0 && m.cb.SaveThumbnail != nil {
-					if tp, err := m.cb.SaveThumbnail(msg.ChatID, msg.ID, thumb); err == nil {
+					if tp, err := m.cb.SaveThumbnail(msg.ChatID, msg.ID, thumb); err != nil {
+						log.Printf("wa: save history thumbnail failed: %v", err)
+					} else {
 						media.ThumbPath = tp
 					}
 				}
 				mediaRows = append(mediaRows, *media)
 			}
-			if msg.Timestamp >= ch.LastMessageTS {
-				ch.LastMessageTS = msg.Timestamp
+			if !msg.Deleted && msg.Timestamp >= latestMsgTS {
+				latestMsgTS = msg.Timestamp
+				if msg.Timestamp > ch.LastMessageTS {
+					ch.LastMessageTS = msg.Timestamp
+				}
 				ch.LastMessageID = msg.ID
-				ch.LastMessagePreview = preview
+				ch.LastMessagePreview = m.ResolveMentionText(ctx, preview)
 			}
 		}
 
@@ -240,6 +308,11 @@ func (m *Manager) processHistorySync(ctx context.Context, cli *whatsmeow.Client,
 
 	if err := m.cache.UpsertHistoryBatch(ctx, chats, messages, contacts, mediaRows); err != nil {
 		return err
+	}
+	if len(reactionRows) > 0 {
+		if err := m.cache.UpsertReactionsBatch(ctx, reactionRows); err != nil {
+			log.Printf("wa: persist history reactions failed: %v", err)
+		}
 	}
 
 	if m.cb.OnSync != nil {
@@ -270,19 +343,44 @@ func (m *Manager) handleReceipt(evt *events.Receipt) {
 		return
 	}
 
-	chatID := canonicalJID(evt.Chat)
 	ids := make([]string, len(evt.MessageIDs))
 	for i, id := range evt.MessageIDs {
 		ids[i] = string(id)
 	}
 
-	if err := m.cache.UpdateReceipts(context.Background(), chatID, ids, status); err != nil {
-		log.Printf("wa: update receipts failed (chat=%s): %v", chatID, err)
-		return
+	ctx := context.Background()
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	candidates := m.chatIDCandidates(ctx, cli, evt.Chat)
+	receiptTS := evt.Timestamp.Unix()
+	if receiptTS <= 0 {
+		receiptTS = time.Now().Unix()
 	}
+	receiptUser := canonicalJID(evt.Sender)
+	if receiptUser == "" && evt.Chat.Server != types.GroupServer {
+		receiptUser = canonicalJID(evt.Chat)
+	}
+	recordUserReceipt := evt.Type != types.ReceiptTypeReadSelf && evt.Type != types.ReceiptTypePlayedSelf && receiptUser != ""
 
-	if m.cb.OnReceipt != nil {
-		m.cb.OnReceipt(ReceiptEvent{ChatID: chatID, MessageIDs: ids, Status: status})
+	for _, chatID := range candidates {
+		if err := m.cache.UpdateReceipts(ctx, chatID, ids, status); err != nil {
+			log.Printf("wa: update receipts failed (chat=%s): %v", chatID, err)
+			continue
+		}
+		if recordUserReceipt {
+			if err := m.cache.UpsertMessageReceipts(ctx, chatID, ids, receiptUser, status, receiptTS); err != nil {
+				log.Printf("wa: upsert message receipts failed (chat=%s): %v", chatID, err)
+			}
+		}
+		if m.cb.OnReceipt != nil {
+			m.cb.OnReceipt(ReceiptEvent{ChatID: chatID, MessageIDs: ids, Status: status})
+		}
+		if evt.Type == types.ReceiptTypeReadSelf {
+			if err := m.cache.MarkChatRead(ctx, chatID); err == nil && m.cb.OnChatUpdate != nil {
+				m.cb.OnChatUpdate(ChatUpdateEvent{ChatID: chatID})
+			}
+		}
 	}
 }
 
@@ -290,20 +388,24 @@ func (m *Manager) handlePresence(evt *events.Presence) {
 	if m.cache == nil || shouldIgnoreChat(evt.From) {
 		return
 	}
-	jid := canonicalJID(evt.From)
+	ctx := context.Background()
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
 	online := !evt.Unavailable
 	var lastSeen int64
 	if !evt.LastSeen.IsZero() {
 		lastSeen = evt.LastSeen.Unix()
 	}
 
-	if err := m.cache.UpdatePresence(context.Background(), jid, online, lastSeen); err != nil {
-		log.Printf("wa: update presence failed: %v", err)
-		return
-	}
-
-	if m.cb.OnPresence != nil {
-		m.cb.OnPresence(PresenceEvent{JID: jid, Online: online, LastSeen: lastSeen})
+	for _, jid := range m.chatIDCandidates(ctx, cli, evt.From) {
+		if err := m.cache.UpdatePresence(ctx, jid, online, lastSeen); err != nil {
+			log.Printf("wa: update presence failed: %v", err)
+			continue
+		}
+		if m.cb.OnPresence != nil {
+			m.cb.OnPresence(PresenceEvent{JID: jid, Online: online, LastSeen: lastSeen})
+		}
 	}
 }
 
@@ -311,19 +413,150 @@ func (m *Manager) handleChatPresence(evt *events.ChatPresence) {
 	if m.cb.OnTyping == nil || shouldIgnoreChat(evt.Chat) {
 		return
 	}
-	chatID := canonicalJID(evt.Chat)
+	ctx := context.Background()
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
 	senderID := canonicalJID(evt.Sender)
 	var senderName string
 	if evt.IsGroup && m.cache != nil && senderID != "" {
-		if resolved, err := m.cache.ResolveDisplayName(context.Background(), senderID); err == nil && resolved != "" {
+		if resolved, err := m.cache.ResolveDisplayName(ctx, senderID); err == nil && resolved != "" {
 			senderName = resolved
 		}
 	}
-	m.cb.OnTyping(TypingEvent{
-		ChatID:     chatID,
-		SenderJID:  senderID,
-		SenderName: senderName,
-		Typing:     evt.State == types.ChatPresenceComposing,
-		Media:      string(evt.Media),
-	})
+	for _, chatID := range m.chatIDCandidates(ctx, cli, evt.Chat) {
+		m.cb.OnTyping(TypingEvent{
+			ChatID:     chatID,
+			SenderJID:  senderID,
+			SenderName: senderName,
+			Typing:     evt.State == types.ChatPresenceComposing,
+			Media:      string(evt.Media),
+		})
+	}
+}
+
+func (m *Manager) handleMarkChatAsRead(evt *events.MarkChatAsRead) {
+	if m.cache == nil || evt == nil || evt.Action == nil || !evt.Action.GetRead() || shouldIgnoreChat(evt.JID) {
+		return
+	}
+	ctx := context.Background()
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	for _, chatID := range m.chatIDCandidates(ctx, cli, evt.JID) {
+		if err := m.cache.MarkChatRead(ctx, chatID); err != nil {
+			log.Printf("wa: mark chat read from appstate failed (chat=%s): %v", chatID, err)
+			continue
+		}
+		if !evt.FromFullSync && m.cb.OnChatUpdate != nil {
+			m.cb.OnChatUpdate(ChatUpdateEvent{ChatID: chatID})
+		}
+	}
+}
+
+func (m *Manager) handleGroupInfoEvent(evt *events.GroupInfo) {
+	if m.cache == nil || evt == nil || evt.Name == nil || evt.Name.Name == "" || shouldIgnoreChat(evt.JID) {
+		return
+	}
+	chatID := canonicalJID(evt.JID)
+	if err := m.cache.UpdateChatName(context.Background(), chatID, evt.Name.Name); err != nil {
+		log.Printf("wa: update group name from event failed: %v", err)
+		return
+	}
+	if m.cb.OnChatUpdate != nil {
+		m.cb.OnChatUpdate(ChatUpdateEvent{ChatID: chatID})
+	}
+}
+
+func (m *Manager) handleJoinedGroupEvent(evt *events.JoinedGroup) {
+	if m.cache == nil || evt == nil || evt.Name == "" || shouldIgnoreChat(evt.JID) {
+		return
+	}
+	chatID := canonicalJID(evt.JID)
+	if err := m.cache.UpdateChatName(context.Background(), chatID, evt.Name); err != nil {
+		log.Printf("wa: update joined group name failed: %v", err)
+		return
+	}
+	if m.cb.OnChatUpdate != nil {
+		m.cb.OnChatUpdate(ChatUpdateEvent{ChatID: chatID})
+	}
+}
+
+func (m *Manager) chatIDCandidatesWithAlt(ctx context.Context, cli *whatsmeow.Client, primary, alt types.JID) []string {
+	ids := m.chatIDCandidates(ctx, cli, primary)
+	if !alt.IsEmpty() {
+		altID := canonicalJID(alt)
+		found := false
+		for _, id := range ids {
+			if id == altID {
+				found = true
+				break
+			}
+		}
+		if !found && altID != "" {
+			ids = append(ids, altID)
+		}
+	}
+	return ids
+}
+
+func (m *Manager) resolveCanonicalChatID(ctx context.Context, cli *whatsmeow.Client, chatJID, altJID types.JID) string {
+	candidates := m.chatIDCandidatesWithAlt(ctx, cli, chatJID, altJID)
+	if len(candidates) == 0 {
+		return ""
+	}
+	if m.cache != nil {
+		for _, id := range candidates {
+			if ch, err := m.cache.GetChat(ctx, id); err == nil && ch != nil {
+				return id
+			}
+		}
+	}
+	// Prefer PN JID over LID when creating a new 1:1 chat if both are known.
+	for _, id := range candidates {
+		if len(id) > len("@s.whatsapp.net") && id[len(id)-len("@s.whatsapp.net"):] == "@s.whatsapp.net" {
+			return id
+		}
+	}
+	return candidates[0]
+}
+
+func extractMessageQuotedThumb(waMsg *waE2E.Message) []byte {
+	if waMsg == nil {
+		return nil
+	}
+	var ctxInfo *waE2E.ContextInfo
+	switch {
+	case waMsg.GetExtendedTextMessage() != nil:
+		ctxInfo = waMsg.GetExtendedTextMessage().GetContextInfo()
+	case waMsg.GetImageMessage() != nil:
+		ctxInfo = waMsg.GetImageMessage().GetContextInfo()
+	case waMsg.GetVideoMessage() != nil:
+		ctxInfo = waMsg.GetVideoMessage().GetContextInfo()
+	case waMsg.GetPtvMessage() != nil:
+		ctxInfo = waMsg.GetPtvMessage().GetContextInfo()
+	case waMsg.GetAudioMessage() != nil:
+		ctxInfo = waMsg.GetAudioMessage().GetContextInfo()
+	case waMsg.GetDocumentMessage() != nil:
+		ctxInfo = waMsg.GetDocumentMessage().GetContextInfo()
+	case waMsg.GetStickerMessage() != nil:
+		ctxInfo = waMsg.GetStickerMessage().GetContextInfo()
+	}
+	if ctxInfo == nil {
+		return nil
+	}
+	return extractQuotedThumbnail(ctxInfo.GetQuotedMessage())
+}
+
+func normalizeMuteEndTime(raw uint64) int64 {
+	if raw == 0 {
+		return 0
+	}
+	if raw > 1e14 || raw == ^uint64(0) {
+		return -1
+	}
+	if raw > 1e11 {
+		return int64(raw / 1000)
+	}
+	return int64(raw)
 }

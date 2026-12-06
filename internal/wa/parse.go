@@ -50,6 +50,20 @@ func parseMessageEvent(evt *events.Message) (store.Message, *store.MediaRecord, 
 	}
 
 	waMsg := evt.Message
+	if evt.IsViewOnce {
+		tag := "[View-once message]"
+		switch {
+		case waMsg.GetImageMessage() != nil:
+			tag = "[View-once photo]"
+		case waMsg.GetVideoMessage() != nil, waMsg.GetPtvMessage() != nil:
+			tag = "[View-once video]"
+		case waMsg.GetAudioMessage() != nil:
+			tag = "[View-once audio]"
+		}
+		msg.Type = "text"
+		msg.Body = tag
+		return msg, nil, nil, tag, true
+	}
 	var (
 		media   *store.MediaRecord
 		thumb   []byte
@@ -92,8 +106,11 @@ func parseMessageEvent(evt *events.Message) (store.Message, *store.MediaRecord, 
 		}
 		preview = mediaPreview("[Photo]", msg.Body)
 
-	case waMsg.GetVideoMessage() != nil:
+	case waMsg.GetVideoMessage() != nil, waMsg.GetPtvMessage() != nil:
 		vid := waMsg.GetVideoMessage()
+		if vid == nil {
+			vid = waMsg.GetPtvMessage()
+		}
 		msg.Type = "video"
 		msg.Body = vid.GetCaption()
 		ctxInfo = vid.GetContextInfo()
@@ -166,8 +183,14 @@ func parseMessageEvent(evt *events.Message) (store.Message, *store.MediaRecord, 
 
 	case waMsg.GetStickerMessage() != nil:
 		stk := waMsg.GetStickerMessage()
-		msg.Type = "sticker"
 		ctxInfo = stk.GetContextInfo()
+		if evt.IsLottieSticker || stk.GetIsLottie() {
+			msg.Type = "text"
+			msg.Body = "[Sticker]"
+			preview = "[Sticker]"
+			break
+		}
+		msg.Type = "sticker"
 		media = &store.MediaRecord{
 			MessageID:     msg.ID,
 			ChatID:        msg.ChatID,
@@ -185,15 +208,55 @@ func parseMessageEvent(evt *events.Message) (store.Message, *store.MediaRecord, 
 		}
 		preview = "[Sticker]"
 
+	case waMsg.GetPollCreationMessage() != nil, waMsg.GetPollCreationMessageV2() != nil, waMsg.GetPollCreationMessageV3() != nil:
+		poll := waMsg.GetPollCreationMessage()
+		if poll == nil {
+			poll = waMsg.GetPollCreationMessageV2()
+		}
+		if poll == nil {
+			poll = waMsg.GetPollCreationMessageV3()
+		}
+		msg.Type = "text"
+		msg.Body = mediaPreview("[Poll]", poll.GetName())
+		ctxInfo = poll.GetContextInfo()
+		preview = msg.Body
+
+	case waMsg.GetLocationMessage() != nil:
+		loc := waMsg.GetLocationMessage()
+		msg.Type = "text"
+		msg.Body = mediaPreview("[Location]", loc.GetName())
+		ctxInfo = loc.GetContextInfo()
+		preview = msg.Body
+
+	case waMsg.GetContactMessage() != nil:
+		ct := waMsg.GetContactMessage()
+		msg.Type = "text"
+		msg.Body = mediaPreview("[Contact]", ct.GetDisplayName())
+		ctxInfo = ct.GetContextInfo()
+		preview = msg.Body
+
 	case waMsg.GetProtocolMessage() != nil:
 		proto := waMsg.GetProtocolMessage()
-		if proto.GetType() == waE2E.ProtocolMessage_REVOKE && proto.GetKey().GetID() != "" {
+		switch proto.GetType() {
+		case waE2E.ProtocolMessage_REVOKE:
+			if proto.GetKey().GetID() == "" {
+				return store.Message{}, nil, nil, "", false
+			}
 			msg.ID = proto.GetKey().GetID()
 			msg.Type = "text"
 			msg.Body = ""
 			msg.Deleted = true
 			preview = "This message was deleted"
-		} else {
+		case waE2E.ProtocolMessage_MESSAGE_EDIT:
+			if proto.GetKey().GetID() == "" || proto.GetEditedMessage() == nil {
+				return store.Message{}, nil, nil, "", false
+			}
+			editedEvt := *evt
+			editedEvt.Info.ID = types.MessageID(proto.GetKey().GetID())
+			editedEvt.IsEdit = true
+			editedEvt.Message = proto.GetEditedMessage()
+			return parseMessageEvent(&editedEvt)
+		default:
 			return store.Message{}, nil, nil, "", false
 		}
 
@@ -216,19 +279,42 @@ func parseMessageEvent(evt *events.Message) (store.Message, *store.MediaRecord, 
 	return msg, media, thumb, preview, true
 }
 
+func unwrapQuotedMessage(q *waE2E.Message) *waE2E.Message {
+	for i := 0; i < 4 && q != nil; i++ {
+		switch {
+		case q.GetEphemeralMessage() != nil:
+			q = q.GetEphemeralMessage().GetMessage()
+		case q.GetViewOnceMessage() != nil:
+			q = q.GetViewOnceMessage().GetMessage()
+		case q.GetViewOnceMessageV2() != nil:
+			q = q.GetViewOnceMessageV2().GetMessage()
+		case q.GetViewOnceMessageV2Extension() != nil:
+			q = q.GetViewOnceMessageV2Extension().GetMessage()
+		case q.GetDocumentWithCaptionMessage() != nil:
+			q = q.GetDocumentWithCaptionMessage().GetMessage()
+		default:
+			return q
+		}
+	}
+	return q
+}
+
 func extractQuotedPreview(q *waE2E.Message) string {
+	q = unwrapQuotedMessage(q)
 	if q == nil {
 		return ""
 	}
 	switch {
 	case q.GetConversation() != "":
-		return truncatePreview(q.GetConversation())
+		return truncateQuoteText(q.GetConversation())
 	case q.GetExtendedTextMessage() != nil:
-		return truncatePreview(q.GetExtendedTextMessage().GetText())
+		return truncateQuoteText(q.GetExtendedTextMessage().GetText())
 	case q.GetImageMessage() != nil:
 		return mediaPreview("[Photo]", q.GetImageMessage().GetCaption())
 	case q.GetVideoMessage() != nil:
 		return videoPreview(q.GetVideoMessage())
+	case q.GetPtvMessage() != nil:
+		return videoPreview(q.GetPtvMessage())
 	case q.GetAudioMessage() != nil:
 		if q.GetAudioMessage().GetPTT() {
 			return "[Voice message]"
@@ -243,12 +329,42 @@ func extractQuotedPreview(q *waE2E.Message) string {
 	}
 }
 
+func extractQuotedThumbnail(q *waE2E.Message) []byte {
+	q = unwrapQuotedMessage(q)
+	if q == nil {
+		return nil
+	}
+	switch {
+	case q.GetImageMessage() != nil:
+		return q.GetImageMessage().GetJPEGThumbnail()
+	case q.GetVideoMessage() != nil:
+		return q.GetVideoMessage().GetJPEGThumbnail()
+	case q.GetPtvMessage() != nil:
+		return q.GetPtvMessage().GetJPEGThumbnail()
+	case q.GetDocumentMessage() != nil:
+		return q.GetDocumentMessage().GetJPEGThumbnail()
+	case q.GetStickerMessage() != nil:
+		return q.GetStickerMessage().GetPngThumbnail()
+	default:
+		return nil
+	}
+}
+
 func mediaPreview(tag, caption string) string {
 	caption = strings.TrimSpace(caption)
 	if caption == "" {
 		return tag
 	}
 	return truncatePreview(tag + " " + caption)
+}
+
+func truncateQuoteText(s string) string {
+	s = strings.TrimSpace(s)
+	runes := []rune(s)
+	if len(runes) <= 240 {
+		return s
+	}
+	return string(runes[:239]) + "…"
 }
 
 func truncatePreview(s string) string {

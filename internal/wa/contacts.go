@@ -15,13 +15,18 @@ func (m *Manager) handlePushName(evt *events.PushName) {
 	if m.cache == nil || shouldIgnoreChat(evt.JID) || evt.NewPushName == "" {
 		return
 	}
-	jid := canonicalJID(evt.JID)
-	if err := m.cache.UpdatePushName(context.Background(), jid, evt.NewPushName); err != nil {
-		log.Printf("wa: update push name failed: %v", err)
-		return
-	}
-	if m.cb.OnContact != nil {
-		m.cb.OnContact(ContactEvent{JID: jid})
+	ctx := context.Background()
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	for _, jid := range m.chatIDCandidates(ctx, cli, evt.JID) {
+		if err := m.cache.UpdatePushName(ctx, jid, evt.NewPushName); err != nil {
+			log.Printf("wa: update push name failed: %v", err)
+			continue
+		}
+		if m.cb.OnContact != nil {
+			m.cb.OnContact(ContactEvent{JID: jid})
+		}
 	}
 }
 
@@ -41,24 +46,22 @@ func (m *Manager) handleContact(evt *events.Contact) {
 	if fullName == "" {
 		return
 	}
-	jid := canonicalJID(evt.JID)
-	contacts := []store.Contact{{JID: jid, FullName: fullName}}
-
+	ctx := context.Background()
 	m.mu.Lock()
 	cli := m.client
 	m.mu.Unlock()
-	if cli != nil && cli.Store != nil && cli.Store.LIDs != nil {
-		if lid, err := cli.Store.LIDs.GetLIDForPN(context.Background(), evt.JID); err == nil && !lid.IsEmpty() {
-			contacts = append(contacts, store.Contact{JID: canonicalJID(lid), FullName: fullName})
-		}
+	candidates := m.chatIDCandidates(ctx, cli, evt.JID)
+	contacts := make([]store.Contact, 0, len(candidates))
+	for _, id := range candidates {
+		contacts = append(contacts, store.Contact{JID: id, FullName: fullName})
 	}
 
-	if err := m.cache.UpsertContacts(context.Background(), contacts); err != nil {
+	if err := m.cache.UpsertContacts(ctx, contacts); err != nil {
 		log.Printf("wa: update contact failed: %v", err)
 		return
 	}
-	if m.cb.OnContact != nil {
-		m.cb.OnContact(ContactEvent{JID: jid})
+	if m.cb.OnContact != nil && len(candidates) > 0 {
+		m.cb.OnContact(ContactEvent{JID: candidates[0]})
 	}
 }
 
@@ -66,7 +69,13 @@ func (m *Manager) syncContactsFromStore(cli *whatsmeow.Client) {
 	if m.cache == nil || cli == nil || cli.Store == nil || cli.Store.Contacts == nil {
 		return
 	}
-	ctx := context.Background()
+	m.contactSyncMu.Lock()
+	defer m.contactSyncMu.Unlock()
+
+	ctx := m.getSessionCtx()
+	if ctx.Err() != nil {
+		return
+	}
 	all, err := cli.Store.Contacts.GetAllContacts(ctx)
 	if err != nil {
 		log.Printf("wa: load contacts from session store failed: %v", err)

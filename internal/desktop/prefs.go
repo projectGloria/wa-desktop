@@ -93,11 +93,12 @@ func (s *PrefsStore) Get() Prefs {
 // Update mutates preferences under lock and persists them atomically to disk.
 func (s *PrefsStore) Update(fn func(*Prefs)) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	next := s.prefs
 	fn(&next)
 	next = sanitizePrefs(next)
 	s.prefs = next
-	s.mu.Unlock()
 
 	return s.save(next)
 }
@@ -106,7 +107,8 @@ func (s *PrefsStore) save(p Prefs) error {
 	if s.path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create prefs dir: %w", err)
 	}
 
@@ -115,9 +117,19 @@ func (s *PrefsStore) save(p Prefs) error {
 		return fmt.Errorf("marshal prefs: %w", err)
 	}
 
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, "config-*.tmp")
+	if err != nil {
 		return fmt.Errorf("write temp prefs: %w", err)
+	}
+	tmp := tmpFile.Name()
+	_, wErr := tmpFile.Write(data)
+	cErr := tmpFile.Close()
+	if wErr != nil || cErr != nil {
+		_ = os.Remove(tmp)
+		if wErr != nil {
+			return fmt.Errorf("write temp prefs: %w", wErr)
+		}
+		return fmt.Errorf("close temp prefs: %w", cErr)
 	}
 	if err := os.Rename(tmp, s.path); err != nil {
 		_ = os.Remove(tmp)

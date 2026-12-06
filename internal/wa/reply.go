@@ -44,9 +44,13 @@ func (m *Manager) prepareReply(ctx context.Context, outgoing *store.Message, id,
 	outgoing.ReplyToID = id
 	outgoing.ReplyToSender = author
 	outgoing.ReplyToPreview = extractQuotedPreview(quote)
-	return &waE2E.ContextInfo{
-		StanzaID: proto.String(id), Participant: proto.String(author), QuotedMessage: quote,
-	}, nil
+	ci := &waE2E.ContextInfo{
+		StanzaID: proto.String(id), QuotedMessage: quote,
+	}
+	if author != "" {
+		ci.Participant = proto.String(author)
+	}
+	return ci, nil
 }
 
 func quotedContent(target *store.Message, thumbnail []byte) *waE2E.Message {

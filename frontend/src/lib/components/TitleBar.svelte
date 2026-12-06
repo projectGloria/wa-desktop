@@ -34,7 +34,7 @@
 
   function handleToggleMaximise(): void {
     toggleMaximiseWindow()
-    void syncMaximisedState()
+    setTimeout(() => void syncMaximisedState(), 50)
   }
 
   onMount(() => {

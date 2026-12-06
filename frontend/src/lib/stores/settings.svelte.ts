@@ -1,5 +1,5 @@
 import { main, media } from '../../../wailsjs/go/models'
-import { clearMediaCache, getMediaCacheStats, getSettings, updateSettings } from '../api/wa'
+import { clearMediaCache, getMediaCacheStats, getSettings, onSettingsChanged, updateSettings } from '../api/wa'
 
 export type ThemeId = 'dark' | 'light' | 'claude-light' | 'claude-dark'
 
@@ -14,14 +14,21 @@ class SettingsStore {
   cacheStats = $state<media.CacheStats>({ usedBytes: 0, maxBytes: 250 * 1024 * 1024, fileCount: 0 })
   saving = $state(false)
   clearing = $state(false)
+  error = $state<string | null>(null)
 
-  async init(): Promise<void> {
-    try {
-      const s = await getSettings()
+  init(): () => void {
+    const offChanged = onSettingsChanged((s) => {
       this.apply(s)
-    } catch {
-      // Ignore outside Wails runtime
-    }
+    })
+    void (async () => {
+      try {
+        const s = await getSettings()
+        this.apply(s)
+      } catch {
+        // Ignore outside Wails runtime
+      }
+    })()
+    return offChanged
   }
 
   private apply(s: main.AppSettings): void {
@@ -34,6 +41,7 @@ class SettingsStore {
 
   async save(patch: Partial<main.AppSettings>): Promise<void> {
     this.saving = true
+    this.error = null
     try {
       const next = main.AppSettings.createFrom({
         theme: patch.theme ?? this.theme,
@@ -44,6 +52,8 @@ class SettingsStore {
       const saved = await updateSettings(next)
       this.apply(saved)
       await this.refreshCacheStats()
+    } catch (err) {
+      this.error = err instanceof Error ? err.message : String(err)
     } finally {
       this.saving = false
     }
@@ -59,8 +69,11 @@ class SettingsStore {
 
   async clearCache(): Promise<void> {
     this.clearing = true
+    this.error = null
     try {
       this.cacheStats = await clearMediaCache()
+    } catch (err) {
+      this.error = err instanceof Error ? err.message : String(err)
     } finally {
       this.clearing = false
     }

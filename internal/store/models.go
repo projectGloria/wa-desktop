@@ -10,7 +10,7 @@ type Chat struct {
 	LastMessagePreview string `json:"lastMessagePreview"`
 	LastMessageTS      int64  `json:"lastMessageTs"`
 	Archived           bool   `json:"archived"`
-	Pinned             int    `json:"pinned"`
+	Pinned             int64  `json:"pinned"`
 	MuteUntil          int64  `json:"muteUntil"`
 	Hidden             bool   `json:"hidden"`
 	CustomName         string `json:"customName,omitempty"`
@@ -43,11 +43,14 @@ type Message struct {
 	Timestamp      int64         `json:"timestamp"`
 	Type           string        `json:"type"`
 	Body           string        `json:"body"`
-	ReplyToID      string        `json:"replyToId,omitempty"`
-	ReplyToSender  string        `json:"replyToSender,omitempty"`
-	ReplyToSenderName string      `json:"replyToSenderName,omitempty"`
-	ReplyToPreview string        `json:"replyToPreview,omitempty"`
-	Status         string        `json:"status,omitempty"`
+	ReplyToID          string            `json:"replyToId,omitempty"`
+	ReplyToSender      string            `json:"replyToSender,omitempty"`
+	ReplyToSenderName  string            `json:"replyToSenderName,omitempty"`
+	ReplyToPreview     string            `json:"replyToPreview,omitempty"`
+	ReplyToType        string            `json:"replyToType,omitempty"`
+	ReplyToHasThumb    bool              `json:"replyToHasThumb,omitempty"`
+	ReplyToMediaStatus string            `json:"replyToMediaStatus,omitempty"`
+	Status             string            `json:"status,omitempty"`
 	Edited         bool          `json:"edited,omitempty"`
 	Deleted        bool          `json:"deleted,omitempty"`
 	Media          *MessageMedia     `json:"media,omitempty"`
@@ -69,6 +72,48 @@ type Reaction struct {
 	SenderJID string `json:"senderJid"`
 	Emoji     string `json:"emoji"`
 	Timestamp int64  `json:"timestamp,omitempty"`
+}
+
+// LinkPreview holds cached OpenGraph/oEmbed metadata for a URL.
+type LinkPreview struct {
+	URL         string `json:"url"`
+	Domain      string `json:"domain"`
+	Title       string `json:"title"`
+	Description string `json:"description,omitempty"`
+	SiteName    string `json:"siteName,omitempty"`
+	ImageURL    string `json:"imageUrl,omitempty"`
+	ImagePath   string `json:"-"`
+	HasImage    bool   `json:"hasImage,omitempty"`
+	FetchedAt   int64  `json:"fetchedAt"`
+}
+
+// ReceiptDetail represents per-recipient delivery/read/played timestamps for a message.
+type ReceiptDetail struct {
+	UserJID     string `json:"userJid"`
+	DisplayName string `json:"displayName,omitempty"`
+	DeliveredAt int64  `json:"deliveredAt,omitempty"`
+	ReadAt      int64  `json:"readAt,omitempty"`
+	PlayedAt    int64  `json:"playedAt,omitempty"`
+}
+
+// ReactionDetail represents a single reaction with resolved sender display name.
+type ReactionDetail struct {
+	SenderJID   string `json:"senderJid"`
+	DisplayName string `json:"displayName,omitempty"`
+	Emoji       string `json:"emoji"`
+	Timestamp   int64  `json:"timestamp,omitempty"`
+}
+
+// MessageInfo holds receipt and reaction details for the Message Info drawer.
+type MessageInfo struct {
+	ChatID    string           `json:"chatId"`
+	MessageID string           `json:"messageId"`
+	FromMe    bool             `json:"fromMe"`
+	Timestamp int64            `json:"timestamp"`
+	Status    string           `json:"status,omitempty"`
+	Edited    bool             `json:"edited,omitempty"`
+	Receipts  []ReceiptDetail  `json:"receipts"`
+	Reactions []ReactionDetail `json:"reactions"`
 }
 
 // SearchHit represents a single FTS5 full-text message search match.

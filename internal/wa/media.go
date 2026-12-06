@@ -157,6 +157,10 @@ func (m *Manager) SendVoice(ctx context.Context, chatID, path, replyToID string)
 }
 
 func (m *Manager) sendFile(ctx context.Context, chatID, filePath, origName, caption, replyToID, kind string) (store.Message, error) {
+	return m.sendFileWithContext(ctx, chatID, filePath, origName, caption, replyToID, kind, nil)
+}
+
+func (m *Manager) sendFileWithContext(ctx context.Context, chatID, filePath, origName, caption, replyToID, kind string, extraCtx *waE2E.ContextInfo) (store.Message, error) {
 	m.mu.Lock()
 	cli := m.client
 	m.mu.Unlock()
@@ -169,6 +173,14 @@ func (m *Manager) sendFile(ctx context.Context, chatID, filePath, origName, capt
 		return store.Message{}, fmt.Errorf("invalid chat jid: %w", err)
 	}
 
+	info, err := os.Stat(filePath)
+	if err != nil {
+		return store.Message{}, fmt.Errorf("stat file: %w", err)
+	}
+	const maxMediaSendBytes = 64 << 20
+	if info.Size() > maxMediaSendBytes {
+		return store.Message{}, fmt.Errorf("file exceeds %d MB limit", maxMediaSendBytes>>20)
+	}
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return store.Message{}, fmt.Errorf("read file: %w", err)
@@ -190,11 +202,11 @@ func (m *Manager) sendFile(ctx context.Context, chatID, filePath, origName, capt
 	}
 	var duration uint32
 	if kind == "voice" {
-		end := bytes.LastIndex(data, []byte("OggS"))
-		if !bytes.HasPrefix(data, []byte("OggS")) || !bytes.Contains(data[:min(len(data), 100)], []byte("OpusHead")) || end < 0 || len(data)-end < 27 {
+		d, ok := oggOpusDurationSec(data)
+		if !ok {
 			return store.Message{}, errors.New("invalid Ogg Opus recording")
 		}
-		duration = max(1, uint32(binary.LittleEndian.Uint64(data[end+6:end+14])/48000))
+		duration = d
 		msgType, mimeType, waMediaType = "audio", "audio/ogg; codecs=opus", whatsmeow.MediaAudio
 	}
 	caption = strings.TrimSpace(caption)
@@ -224,6 +236,12 @@ func (m *Manager) sendFile(ctx context.Context, chatID, filePath, origName, capt
 	if err != nil {
 		return store.Message{}, err
 	}
+	if ctxInfo == nil && extraCtx != nil {
+		ctxInfo = extraCtx
+	} else if ctxInfo != nil && extraCtx != nil && extraCtx.GetIsForwarded() {
+		ctxInfo.IsForwarded = extraCtx.IsForwarded
+		ctxInfo.ForwardingScore = extraCtx.ForwardingScore
+	}
 	upResp, err := cli.Upload(ctx, data, waMediaType)
 	if err != nil {
 		return store.Message{}, fmt.Errorf("upload media: %w", err)
@@ -243,7 +261,9 @@ func (m *Manager) sendFile(ctx context.Context, chatID, filePath, origName, capt
 	cachedPath := ""
 	fileSize := int64(len(data))
 	if m.cb.StoreLocalFile != nil {
-		if p, n, cErr := m.cb.StoreLocalFile(canonChat, msgID, filePath, mimeType); cErr == nil {
+		if p, n, cErr := m.cb.StoreLocalFile(canonChat, msgID, filePath, mimeType); cErr != nil {
+			log.Printf("wa: store local outgoing file failed (chat=%s id=%s): %v", canonChat, msgID, cErr)
+		} else {
 			cachedPath = p
 			if n > 0 {
 				fileSize = n
@@ -296,7 +316,11 @@ func (m *Manager) sendFile(ctx context.Context, chatID, filePath, origName, capt
 		log.Printf("wa: send media message failed (chat=%s): %v", canonChat, err)
 		localMsg.Status = "failed"
 		if m.cache != nil {
-			_ = m.cache.UpdateMessageStatus(ctx, canonChat, msgID, "failed", 0)
+			updCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if uErr := m.cache.UpdateMessageStatus(updCtx, canonChat, msgID, "failed", 0); uErr != nil {
+				log.Printf("wa: update failed media status failed: %v", uErr)
+			}
+			cancel()
 		}
 		if m.cb.OnReceipt != nil {
 			m.cb.OnReceipt(ReceiptEvent{ChatID: canonChat, MessageIDs: []string{msgID}, Status: "failed"})
@@ -310,7 +334,11 @@ func (m *Manager) sendFile(ctx context.Context, chatID, filePath, origName, capt
 	}
 	localMsg.Status = "sent"
 	if m.cache != nil {
-		_ = m.cache.UpdateMessageStatus(ctx, canonChat, msgID, "sent", serverTS)
+		updCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if uErr := m.cache.UpdateMessageStatus(updCtx, canonChat, msgID, "sent", serverTS); uErr != nil {
+			log.Printf("wa: update sent media status failed: %v", uErr)
+		}
+		cancel()
 	}
 	if m.cb.OnReceipt != nil {
 		m.cb.OnReceipt(ReceiptEvent{ChatID: canonChat, MessageIDs: []string{msgID}, Status: "sent"})
@@ -331,7 +359,7 @@ func detectMimeType(fileName string, data []byte) string {
 func classifyMedia(mimeType string) (msgType string, waType whatsmeow.MediaType) {
 	lower := strings.ToLower(mimeType)
 	switch {
-	case lower == "image/jpeg" || lower == "image/png" || lower == "image/webp" || lower == "image/gif":
+	case lower == "image/jpeg" || lower == "image/png" || lower == "image/webp":
 		return "image", whatsmeow.MediaImage
 	case strings.HasPrefix(lower, "video/"):
 		return "video", whatsmeow.MediaVideo
@@ -340,6 +368,48 @@ func classifyMedia(mimeType string) (msgType string, waType whatsmeow.MediaType)
 	default:
 		return "document", whatsmeow.MediaDocument
 	}
+}
+
+// oggOpusDurationSec walks Ogg page headers sequentially to extract the last valid granule position.
+func oggOpusDurationSec(data []byte) (uint32, bool) {
+	if !bytes.HasPrefix(data, []byte("OggS")) || !bytes.Contains(data[:min(len(data), 100)], []byte("OpusHead")) {
+		return 0, false
+	}
+	const invalidGranule = ^uint64(0)
+	var lastGranule uint64
+	var hasValidPage bool
+	off := 0
+	for off+27 <= len(data) {
+		if string(data[off:off+4]) != "OggS" {
+			break
+		}
+		granule := binary.LittleEndian.Uint64(data[off+6 : off+14])
+		nSegs := int(data[off+26])
+		hdrLen := 27 + nSegs
+		if off+hdrLen > len(data) {
+			break
+		}
+		bodyLen := 0
+		for i := 0; i < nSegs; i++ {
+			bodyLen += int(data[off+27+i])
+		}
+		if off+hdrLen+bodyLen > len(data) {
+			break
+		}
+		hasValidPage = true
+		if granule != invalidGranule {
+			lastGranule = granule
+		}
+		off += hdrLen + bodyLen
+	}
+	if !hasValidPage {
+		return 0, false
+	}
+	sec := lastGranule / 48000
+	if sec > uint64(^uint32(0)) {
+		sec = uint64(^uint32(0))
+	}
+	return max(1, uint32(sec)), true
 }
 
 func buildOutgoingMediaMessage(

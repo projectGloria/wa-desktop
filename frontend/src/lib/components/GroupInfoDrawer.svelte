@@ -29,17 +29,19 @@
   let nameDraft = $state('')
   let editingTopic = $state(false)
   let topicDraft = $state('')
+  let loadSeq = 0
 
   async function loadInfo(id: string): Promise<void> {
+    const seq = ++loadSeq
     loading = true
     error = ''
     try {
       const res = await getGroupInfo(id)
-      if (chatId === id) info = res
+      if (seq === loadSeq && chatId === id) info = res
     } catch (err) {
-      if (chatId === id) error = err instanceof Error ? err.message : String(err)
+      if (seq === loadSeq && chatId === id) error = err instanceof Error ? err.message : String(err)
     } finally {
-      if (chatId === id) loading = false
+      if (seq === loadSeq && chatId === id) loading = false
     }
   }
 

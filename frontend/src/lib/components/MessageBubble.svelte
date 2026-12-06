@@ -1,6 +1,8 @@
 <script lang="ts">
   import type { store } from '../../../wailsjs/go/models'
+  import { mediaFileUrl, mediaThumbUrl, openExternalURL } from '../api/wa'
   import { replyAuthorFallback, formatJidLabel, formatTime, senderColor } from '../utils/format'
+  import LinkPreviewCard from './LinkPreviewCard.svelte'
   import MediaContent from './MediaContent.svelte'
 
   const QUICK_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏']
@@ -14,6 +16,8 @@
     onReply?: (message: store.Message) => void
     onReact?: (message: store.Message, emoji: string) => void
     onDelete?: (message: store.Message, forEveryone: boolean) => void
+    onForward?: (message: store.Message) => void
+    onInfo?: (message: store.Message) => void
     onOpenLightbox?: (url: string, caption: string) => void
     onMediaLoaded?: () => void
   }
@@ -27,6 +31,8 @@
     onReply,
     onReact,
     onDelete,
+    onForward,
+    onInfo,
     onOpenLightbox,
     onMediaLoaded,
   }: Props = $props()
@@ -34,33 +40,40 @@
   type TextSegment =
     | { kind: 'text'; text: string }
     | { kind: 'mention'; label: string; isSelf: boolean }
+    | { kind: 'link'; text: string; href: string }
 
-  const MENTION_RE = /@(\d{7,20})/g
+  const TOKEN_RE = /@(\d{7,20})|((?:https?:\/\/|www\.)[^\s<>"'\)\]]+)/gi
 
-  function splitMentions(
+  function cleanLinkHref(raw: string): { text: string; href: string } {
+    const text = raw.replace(/[.,;:!?]+$/, '')
+    const href = text.toLowerCase().startsWith('www.') ? `https://${text}` : text
+    return { text, href }
+  }
+
+  function tokenizeBody(
     raw: string,
     mentions: Record<string, string> | undefined,
     ownIds: string[],
+    allowLinks = true,
   ): TextSegment[] {
-    if (!raw || !mentions || Object.keys(mentions).length === 0) {
-      return [{ kind: 'text', text: raw }]
-    }
+    if (!raw) return [{ kind: 'text', text: '' }]
     const segs: TextSegment[] = []
     let last = 0
-    for (const match of raw.matchAll(MENTION_RE)) {
+    for (const match of raw.matchAll(TOKEN_RE)) {
       const idx = match.index ?? 0
-      const digits = match[1]
-      const resolved = mentions[digits]
-      if (!resolved) continue
-      if (idx > last) {
-        segs.push({ kind: 'text', text: raw.slice(last, idx) })
+      if (match[1]) {
+        const digits = match[1]
+        const resolved = mentions?.[digits]
+        if (!resolved) continue
+        if (idx > last) segs.push({ kind: 'text', text: raw.slice(last, idx) })
+        segs.push({ kind: 'mention', label: `@${resolved}`, isSelf: ownIds.includes(digits) })
+        last = idx + match[0].length
+      } else if (match[2] && allowLinks) {
+        const { text, href } = cleanLinkHref(match[2])
+        if (idx > last) segs.push({ kind: 'text', text: raw.slice(last, idx) })
+        segs.push({ kind: 'link', text, href })
+        last = idx + text.length
       }
-      segs.push({
-        kind: 'mention',
-        label: `@${resolved}`,
-        isSelf: ownIds.includes(digits),
-      })
-      last = idx + match[0].length
     }
     if (last < raw.length) {
       segs.push({ kind: 'text', text: raw.slice(last) })
@@ -68,10 +81,46 @@
     return segs
   }
 
-  let bodySegments = $derived(splitMentions(message.body || '', message.mentions, selfIDs))
+  let bodySegments = $derived(tokenizeBody(message.body || '', message.mentions, selfIDs, true))
   let quoteSegments = $derived(
-    splitMentions(message.replyToPreview || 'Message', message.mentions, selfIDs),
+    tokenizeBody(message.replyToPreview || 'Message', message.mentions, selfIDs, true),
   )
+  let quoteLink = $derived.by(() => {
+    const seg = quoteSegments.find((s) => s.kind === 'link')
+    return seg && seg.kind === 'link' ? seg.href : ''
+  })
+  let bodyLinks = $derived.by(() => {
+    if (message.deleted || !message.body) return []
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const seg of bodySegments) {
+      if (seg.kind === 'link' && !seen.has(seg.href)) {
+        seen.add(seg.href)
+        out.push(seg.href)
+      }
+    }
+    return out
+  })
+
+  let quoteThumbBroken = $state(false)
+  let quoteThumbFallback = $state(false)
+  let quoteThumbSrc = $derived.by(() => {
+    if (!message.replyToId || quoteThumbBroken) return ''
+    const rt = message.replyToType
+    if (quoteThumbFallback) {
+      return mediaThumbUrl(message.chatId, 'quote:' + message.id)
+    }
+    if (rt === 'sticker') {
+      return mediaFileUrl(message.chatId, message.replyToId, true)
+    }
+    if (message.replyToHasThumb) {
+      return mediaThumbUrl(message.chatId, message.replyToId)
+    }
+    if (rt === 'image' || rt === 'video' || rt === 'document') {
+      return mediaThumbUrl(message.chatId, 'quote:' + message.id)
+    }
+    return ''
+  })
 
   let reactPickerOpen = $state(false)
   let deleteMenuOpen = $state(false)
@@ -102,7 +151,10 @@
     const byEmoji = new Map<string, { emoji: string; count: number; mine: boolean }>()
     for (const r of list) {
       const existing = byEmoji.get(r.emoji)
-      const isMine = Boolean(selfJID && r.senderJid === selfJID)
+      const rUser = (r.senderJid || '').split('@')[0]
+      const isMine = Boolean(
+        (selfJID && r.senderJid === selfJID) || (rUser && selfIDs.includes(rUser)),
+      )
       if (existing) {
         existing.count += 1
         if (isMine) existing.mine = true
@@ -184,6 +236,28 @@
           {/if}
         </div>
       {/if}
+      {#if onInfo}
+        <button
+          type="button"
+          class="action-btn"
+          title="Message info"
+          aria-label="Message info"
+          onclick={() => onInfo(message)}
+        >
+          ℹ
+        </button>
+      {/if}
+      {#if onForward}
+        <button
+          type="button"
+          class="action-btn"
+          title="Forward"
+          aria-label="Forward message"
+          onclick={() => onForward(message)}
+        >
+          ↪
+        </button>
+      {/if}
       {#if onReply}
         <button
           type="button"
@@ -207,17 +281,54 @@
       {/if}
 
       {#if message.replyToId}
-        <div class="quote" style:border-left-color={senderColor(message.replyToSender || message.replyToId)}>
-          <div class="quote-author">{quoteAuthor}</div>
-          <div class="quote-preview">
-            {#each quoteSegments as seg}
-              {#if seg.kind === 'mention'}
-                <span class="mention" class:self={seg.isSelf}>{seg.label}</span>
-              {:else}
-                {seg.text}
-              {/if}
-            {/each}
+        <div
+          class="quote"
+          class:quote-has-link={Boolean(quoteLink && !quoteThumbSrc)}
+          style:border-left-color={senderColor(message.replyToSender || message.replyToId)}
+        >
+          <div class="quote-top">
+            <div class="quote-text">
+              <div class="quote-author">{quoteAuthor}</div>
+              <div class="quote-preview">
+                {#each quoteSegments as seg}
+                  {#if seg.kind === 'mention'}
+                    <span class="mention" class:self={seg.isSelf}>{seg.label}</span>
+                  {:else if seg.kind === 'link'}
+                    <a
+                      class="msg-link"
+                      href={seg.href}
+                      onclick={(e) => {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        void openExternalURL(seg.href)
+                      }}>{seg.text}</a
+                    >
+                  {:else}
+                    {seg.text}
+                  {/if}
+                {/each}
+              </div>
+            </div>
+            {#if quoteThumbSrc}
+              <img
+                class="quote-thumb"
+                src={quoteThumbSrc}
+                alt=""
+                loading="lazy"
+                decoding="async"
+                onerror={() => {
+                  if (!quoteThumbFallback && message.replyToType !== 'sticker') {
+                    quoteThumbFallback = true
+                  } else {
+                    quoteThumbBroken = true
+                  }
+                }}
+              />
+            {/if}
           </div>
+          {#if quoteLink && !quoteThumbSrc}
+            <LinkPreviewCard url={quoteLink} onLoaded={onMediaLoaded} />
+          {/if}
         </div>
       {/if}
 
@@ -232,12 +343,24 @@
             {#each bodySegments as seg}
               {#if seg.kind === 'mention'}
                 <span class="mention" class:self={seg.isSelf}>{seg.label}</span>
+              {:else if seg.kind === 'link'}
+                <a
+                  class="msg-link"
+                  href={seg.href}
+                  onclick={(e) => {
+                    e.preventDefault()
+                    void openExternalURL(seg.href)
+                  }}>{seg.text}</a
+                >
               {:else}
                 {seg.text}
               {/if}
             {/each}
           </p>
         {/if}
+        {#each bodyLinks as href (href)}
+          <LinkPreviewCard url={href} onLoaded={onMediaLoaded} />
+        {/each}
       {/if}
 
       <div class="meta">
@@ -342,6 +465,28 @@
             </div>
           {/if}
         </div>
+      {/if}
+      {#if onForward}
+        <button
+          type="button"
+          class="action-btn"
+          title="Forward"
+          aria-label="Forward message"
+          onclick={() => onForward(message)}
+        >
+          ↪
+        </button>
+      {/if}
+      {#if onInfo}
+        <button
+          type="button"
+          class="action-btn"
+          title="Message info"
+          aria-label="Message info"
+          onclick={() => onInfo(message)}
+        >
+          ℹ
+        </button>
       {/if}
     </div>
   {/if}
@@ -554,6 +699,40 @@
     border-radius: 4px;
     background-color: rgba(0, 0, 0, 0.12);
     font-size: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .quote-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .quote-text {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .quote-thumb {
+    width: 44px;
+    height: 44px;
+    border-radius: 4px;
+    object-fit: cover;
+    flex-shrink: 0;
+    background-color: rgba(0, 0, 0, 0.22);
+  }
+
+  .msg-link {
+    color: #53bdeb;
+    text-decoration: underline;
+    word-break: break-all;
+  }
+
+  .msg-link:hover {
+    opacity: 0.85;
   }
 
   .quote-author {
@@ -567,11 +746,18 @@
 
   .quote-preview {
     color: var(--text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.4;
     display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
+    -webkit-line-clamp: 4;
+    line-clamp: 4;
     -webkit-box-orient: vertical;
     overflow: hidden;
+  }
+
+  .quote :global(.link-card) {
+    max-width: 100%;
   }
 
   .body {

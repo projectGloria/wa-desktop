@@ -8,6 +8,7 @@ import (
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
+	"io"
 	"os"
 	"strings"
 
@@ -334,6 +335,19 @@ func encodeFileAsJPEG(path string) ([]byte, error) {
 	}
 	defer func() { _ = f.Close() }()
 
+	cfg, _, err := image.DecodeConfig(f)
+	if err != nil {
+		return nil, fmt.Errorf("decode image header (use JPG, PNG, or GIF): %w", err)
+	}
+	const maxDim = 8192
+	const maxPixels = 32_000_000
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxDim || cfg.Height > maxDim || int64(cfg.Width)*int64(cfg.Height) > maxPixels {
+		return nil, fmt.Errorf("image dimensions too large (%dx%d)", cfg.Width, cfg.Height)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("rewind image: %w", err)
+	}
+
 	img, _, err := image.Decode(f)
 	if err != nil {
 		return nil, fmt.Errorf("decode image (use JPG, PNG, or GIF): %w", err)
@@ -344,4 +358,85 @@ func encodeFileAsJPEG(path string) ([]byte, error) {
 		return nil, fmt.Errorf("encode jpeg: %w", err)
 	}
 	return buf.Bytes(), nil
+}
+
+// FetchLinkPreview fetches or returns cached OpenGraph/oEmbed metadata for a URL.
+func (a *App) FetchLinkPreview(rawURL string) (*store.LinkPreview, error) {
+	mm, err := a.mediaManager()
+	if err != nil {
+		return nil, err
+	}
+	return mm.FetchLinkPreview(a.getCtx(), rawURL)
+}
+
+// OpenExternalURL opens a validated http/https URL in the user's default browser.
+func (a *App) OpenExternalURL(rawURL string) error {
+	norm, _, err := media.NormalizeLinkURL(rawURL)
+	if err != nil {
+		return err
+	}
+	ctx := a.getCtx()
+	if ctx == nil {
+		return errors.New("window context not ready")
+	}
+	runtime.BrowserOpenURL(ctx, norm)
+	return nil
+}
+
+// GetMessageInfo returns receipt timestamps and reaction details for a message.
+func (a *App) GetMessageInfo(chatID, messageID string) (*store.MessageInfo, error) {
+	st, err := a.store()
+	if err != nil {
+		return nil, err
+	}
+	info, err := st.GetMessageInfo(a.getCtx(), chatID, messageID)
+	if err != nil {
+		return nil, err
+	}
+	if info == nil {
+		return nil, nil
+	}
+	a.mu.Lock()
+	mgr := a.waMgr
+	a.mu.Unlock()
+	if mgr != nil {
+		for i := range info.Receipts {
+			if info.Receipts[i].DisplayName == "" || info.Receipts[i].DisplayName == info.Receipts[i].UserJID {
+				info.Receipts[i].DisplayName = mgr.ResolveJIDName(a.getCtx(), info.Receipts[i].UserJID)
+			}
+		}
+		for i := range info.Reactions {
+			if info.Reactions[i].DisplayName == "" || info.Reactions[i].DisplayName == info.Reactions[i].SenderJID {
+				info.Reactions[i].DisplayName = mgr.ResolveJIDName(a.getCtx(), info.Reactions[i].SenderJID)
+			}
+		}
+	}
+	return info, nil
+}
+
+// ForwardMessage forwards a message to one or more target chats.
+func (a *App) ForwardMessage(fromChatID, messageID string, toChatIDs []string) error {
+	mgr, err := a.manager()
+	if err != nil {
+		return err
+	}
+	return mgr.ForwardMessage(a.getCtx(), fromChatID, messageID, toChatIDs)
+}
+
+// GetContactInfo returns rich profile, About bio, and common groups for a 1:1 chat.
+func (a *App) GetContactInfo(chatID string) (*wa.ContactInfo, error) {
+	mgr, err := a.manager()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.GetContactInfo(a.getCtx(), chatID)
+}
+
+// ListChatMedia returns cached media, docs, or link messages for a chat's Info drawer.
+func (a *App) ListChatMedia(chatID, kind string, limit int) ([]store.Message, error) {
+	st, err := a.store()
+	if err != nil {
+		return nil, err
+	}
+	return st.ListChatMedia(a.getCtx(), chatID, kind, limit)
 }

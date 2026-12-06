@@ -3,6 +3,7 @@ import {
   clearCustomAvatar as apiClearCustomAvatar,
   deleteMessage as apiDeleteMessage,
   downloadMedia,
+  forwardMessage as apiForwardMessage,
   getChat,
   getChats,
   getMessages,
@@ -87,6 +88,7 @@ class ChatsStore {
   liveMessageSeq = $state(0)
   chatSwitchSeq = $state(0)
   reactionSeq = $state(0)
+  showArchived = $state(false)
   lastReactedMsgId = ''
   toast = $state<{ text: string; isError?: boolean } | null>(null)
 
@@ -94,6 +96,7 @@ class ChatsStore {
 
   private syncDebounce: ReturnType<typeof setTimeout> | null = null
   private typingTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private sendQueues = new Map<string, Promise<void>>()
   private selectToken = 0
 
   get activeChat(): store.Chat | null {
@@ -155,6 +158,10 @@ class ChatsStore {
         clearTimeout(this.syncDebounce)
         this.syncDebounce = null
       }
+      if (this.toastTimer) {
+        clearTimeout(this.toastTimer)
+        this.toastTimer = null
+      }
       for (const timer of this.typingTimers.values()) {
         clearTimeout(timer)
       }
@@ -174,8 +181,14 @@ class ChatsStore {
   }
 
   reset(): void {
+    if (this.toastTimer) {
+      clearTimeout(this.toastTimer)
+      this.toastTimer = null
+    }
+    this.toast = null
     this.chats = []
     this.hasMoreChats = false
+    this.showArchived = false
     this.activeChatId = null
     void setActiveChat('').catch(() => {})
     this.messages = []
@@ -224,9 +237,20 @@ class ChatsStore {
     if (this.loadingChats) return
     this.loadingChats = true
     try {
-      const page = await getChats(0, '', CHAT_PAGE_SIZE)
-      this.chats = page ?? []
-      this.hasMoreChats = this.chats.length === CHAT_PAGE_SIZE
+      const fetchLimit = Math.min(200, Math.max(CHAT_PAGE_SIZE, this.chats.length))
+      const page = await getChats(0, '', fetchLimit)
+      let nextChats = page ?? []
+      if (
+        this.activeChatId &&
+        !nextChats.some((c) => c.id === this.activeChatId)
+      ) {
+        const existingActive = this.chats.find((c) => c.id === this.activeChatId)
+        if (existingActive) {
+          nextChats = [...nextChats, existingActive]
+        }
+      }
+      this.chats = nextChats
+      this.hasMoreChats = (page?.length ?? 0) === fetchLimit
     } catch {
       // Cache may still be initializing before wa:ready fires
     } finally {
@@ -248,6 +272,8 @@ class ChatsStore {
       const appended = next.filter((c) => !seen.has(c.id))
       this.chats = [...this.chats, ...appended]
       this.hasMoreChats = next.length === CHAT_PAGE_SIZE
+    } catch {
+      // Ignore transient load-more errors
     } finally {
       this.loadingChats = false
     }
@@ -255,7 +281,12 @@ class ChatsStore {
 
   async selectChat(chatId: string): Promise<void> {
     const token = ++this.selectToken
+    const switched = this.activeChatId !== chatId
     this.activeChatId = chatId
+    if (switched) {
+      this.messages = []
+      this.hasMoreMessages = false
+    }
     void setActiveChat(chatId).catch(() => {})
     this.replyTo = null
     this.pendingAttachment = null
@@ -296,6 +327,12 @@ class ChatsStore {
       this.hasMoreMessages = this.messages.length === MSG_PAGE_SIZE
       this.chatSwitchSeq++
       void this.markActiveChatRead()
+    } catch {
+      if (token === this.selectToken) {
+        this.messages = []
+        this.hasMoreMessages = false
+        this.showToast('Failed to load messages', true)
+      }
     } finally {
       if (token === this.selectToken) {
         this.loadingChat = false
@@ -314,12 +351,13 @@ class ChatsStore {
       return 0
     }
 
+    const token = this.selectToken
     const chatId = this.activeChatId
     const oldest = this.messages[0]
     this.loadingOlder = true
     try {
       const older = await getMessages(chatId, oldest.timestamp, oldest.id, MSG_PAGE_SIZE)
-      if (this.activeChatId !== chatId) return 0
+      if (token !== this.selectToken || this.activeChatId !== chatId) return 0
       if (!older || older.length === 0) {
         this.hasMoreMessages = false
         return 0
@@ -333,28 +371,50 @@ class ChatsStore {
       this.messages = [...uniqueOlder, ...this.messages]
       this.hasMoreMessages = older.length === MSG_PAGE_SIZE
       return uniqueOlder.length
+    } catch {
+      return 0
     } finally {
-      this.loadingOlder = false
+      if (token === this.selectToken) {
+        this.loadingOlder = false
+      }
     }
   }
 
-  async sendText(text: string): Promise<boolean> {
+  sendText(text: string, explicitReplyId?: string): Promise<boolean> {
     const chatId = this.activeChatId
     const trimmed = text.trim()
-    if (!chatId || !trimmed) return false
+    if (!chatId || !trimmed) return Promise.resolve(false)
 
-    const reply = this.replyTo
-    const replyId = reply?.id ?? ''
+    const reply = explicitReplyId !== undefined ? null : this.replyTo
+    const replyId = explicitReplyId ?? (reply?.id ?? '')
     this.sendError = null
 
-    try {
-      await sendMessage(chatId, trimmed, replyId)
-      if (this.activeChatId === chatId && this.replyTo === reply) this.replyTo = null
-      return true
-    } catch (err) {
-      if (this.activeChatId === chatId) this.sendError = err instanceof Error ? err.message : String(err)
-      return false
-    }
+    const prev = this.sendQueues.get(chatId) ?? Promise.resolve()
+    const task = prev.then(async (): Promise<boolean> => {
+      try {
+        await sendMessage(chatId, trimmed, replyId)
+        if (this.activeChatId === chatId && reply && this.replyTo === reply) {
+          this.replyTo = null
+        }
+        return true
+      } catch (err) {
+        if (this.activeChatId === chatId) {
+          this.sendError = err instanceof Error ? err.message : String(err)
+        }
+        return false
+      }
+    })
+    const queued = task.then(
+      () => undefined,
+      () => undefined,
+    )
+    this.sendQueues.set(chatId, queued)
+    void queued.then(() => {
+      if (this.sendQueues.get(chatId) === queued) {
+        this.sendQueues.delete(chatId)
+      }
+    })
+    return task
   }
 
   async sendPendingAttachment(caption: string): Promise<boolean> {
@@ -460,15 +520,16 @@ class ChatsStore {
   }
 
   selectAdjacentChat(delta: -1 | 1): void {
-    if (this.chats.length === 0) return
+    const visible = this.chats.filter((c) => (this.showArchived ? c.archived : !c.archived))
+    if (visible.length === 0) return
     const idx = this.activeChatId
-      ? this.chats.findIndex((c) => c.id === this.activeChatId)
+      ? visible.findIndex((c) => c.id === this.activeChatId)
       : -1
     const nextIdx =
       idx === -1
         ? 0
-        : Math.max(0, Math.min(this.chats.length - 1, idx + delta))
-    const nextChat = this.chats[nextIdx]
+        : Math.max(0, Math.min(visible.length - 1, idx + delta))
+    const nextChat = visible[nextIdx]
     if (nextChat && nextChat.id !== this.activeChatId) {
       void this.selectChat(nextChat.id)
     }
@@ -485,11 +546,12 @@ class ChatsStore {
       // Ignore
     }
 
-    if (this.activeChatId !== chatId) return
+    if (this.activeChatId !== chatId || this.loadingChat) return
+    const token = this.selectToken
 
     try {
       const latest = await getMessages(chatId, 0, '', MSG_PAGE_SIZE)
-      if (this.activeChatId !== chatId || !latest) return
+      if (token !== this.selectToken || this.activeChatId !== chatId || !latest) return
       const byId = new Map(this.messages.map((m) => [m.id, m]))
       for (const m of latest) {
         byId.set(m.id, m)
@@ -588,10 +650,11 @@ class ChatsStore {
 
   private async refreshActiveMessages(): Promise<void> {
     const chatId = this.activeChatId
-    if (!chatId) return
+    if (!chatId || this.loadingChat || this.loadingOlder) return
+    const token = this.selectToken
     try {
       const latest = await getMessages(chatId, 0, '', Math.max(MSG_PAGE_SIZE, this.messages.length))
-      if (this.activeChatId !== chatId || !latest) return
+      if (token !== this.selectToken || this.activeChatId !== chatId || !latest) return
       this.messages = latest
     } catch {
       // Ignore
@@ -656,8 +719,15 @@ class ChatsStore {
     }, isError ? 5000 : 2600)
   }
 
+  private isOwnSender(senderJid: string): boolean {
+    if (!senderJid) return false
+    if (this.selfJID && senderJid === this.selfJID) return true
+    const user = senderJid.split('@')[0]
+    return Boolean(user && this.selfIDs.includes(user))
+  }
+
   async reactToMessage(msg: store.Message, emoji: string): Promise<void> {
-    const mine = (msg.reactions ?? []).find((r) => r.senderJid === this.selfJID)
+    const mine = (msg.reactions ?? []).find((r) => this.isOwnSender(r.senderJid))
     const nextEmoji = mine?.emoji === emoji ? '' : emoji
     const senderForTarget = msg.fromMe ? '' : msg.senderJid
     try {
@@ -689,6 +759,21 @@ class ChatsStore {
       const text = err instanceof Error ? err.message : String(err)
       this.sendError = text
       this.showToast(text, true)
+    }
+  }
+
+  async forwardMessage(fromChatId: string, messageId: string, toChatIds: string[]): Promise<boolean> {
+    if (!fromChatId || !messageId || toChatIds.length === 0) return false
+    try {
+      await apiForwardMessage(fromChatId, messageId, toChatIds)
+      this.showToast(
+        toChatIds.length === 1 ? 'Message forwarded' : `Message forwarded to ${toChatIds.length} chats`,
+      )
+      return true
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err)
+      this.showToast(text, true)
+      return false
     }
   }
 

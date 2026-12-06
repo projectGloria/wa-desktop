@@ -21,24 +21,39 @@
   let selectedIndex = $state(0)
   let inputEl = $state<HTMLInputElement | null>(null)
   let searchTimer: ReturnType<typeof setTimeout> | null = null
+  let searchSeq = 0
 
   $effect(() => {
-    if (!open) return
+    if (!open) {
+      if (searchTimer) {
+        clearTimeout(searchTimer)
+        searchTimer = null
+      }
+      return
+    }
     untrack(() => {
       query = ''
       selectedIndex = 0
       void runSearch('')
       queueMicrotask(() => inputEl?.focus())
     })
+    return () => {
+      if (searchTimer) {
+        clearTimeout(searchTimer)
+        searchTimer = null
+      }
+    }
   })
 
   async function runSearch(q: string): Promise<void> {
+    const seq = ++searchSeq
     try {
       const list = await searchChats(q.trim(), 30)
+      if (seq !== searchSeq) return
       results = list ?? []
       selectedIndex = 0
     } catch {
-      results = []
+      if (seq === searchSeq) results = []
     }
   }
 

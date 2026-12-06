@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 )
 
 // ListChats returns chats ordered by pinned DESC, last_message_ts DESC using cursor pagination.
@@ -124,7 +125,11 @@ SELECT
 	m.id, m.chat_id, m.sender_jid,
 	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
 	m.from_me, m.timestamp, m.msg_type, m.body,
-	m.reply_to_id, m.reply_to_sender, m.reply_to_preview,
+	m.reply_to_id, m.reply_to_sender,
+	CASE WHEN rm.id IS NOT NULL AND rm.deleted = 0 AND rm.body != '' THEN rm.body ELSE m.reply_to_preview END,
+	COALESCE(rm.msg_type, ''),
+	CASE WHEN COALESCE(rmd.thumb_path, '') != '' THEN 1 ELSE 0 END,
+	COALESCE(rmd.status, ''),
 	m.status, m.edited, m.deleted,
 	md.mime, md.size, md.status, md.file_name, md.duration,
 	md.width, md.height, md.is_ptt, md.is_animated, md.thumb_path
@@ -132,6 +137,8 @@ FROM messages m
 LEFT JOIN contacts ct ON ct.jid = m.sender_jid
 LEFT JOIN local_overrides lo ON lo.jid = m.sender_jid
 LEFT JOIN media md ON md.chat_id = m.chat_id AND md.message_id = m.id
+LEFT JOIN messages rm ON rm.chat_id = m.chat_id AND rm.id = m.reply_to_id
+LEFT JOIN media rmd ON rmd.chat_id = m.chat_id AND rmd.message_id = m.reply_to_id
 WHERE m.chat_id = ?
 ORDER BY m.timestamp DESC, m.id DESC
 LIMIT ?;
@@ -142,7 +149,11 @@ SELECT
 	m.id, m.chat_id, m.sender_jid,
 	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
 	m.from_me, m.timestamp, m.msg_type, m.body,
-	m.reply_to_id, m.reply_to_sender, m.reply_to_preview,
+	m.reply_to_id, m.reply_to_sender,
+	CASE WHEN rm.id IS NOT NULL AND rm.deleted = 0 AND rm.body != '' THEN rm.body ELSE m.reply_to_preview END,
+	COALESCE(rm.msg_type, ''),
+	CASE WHEN COALESCE(rmd.thumb_path, '') != '' THEN 1 ELSE 0 END,
+	COALESCE(rmd.status, ''),
 	m.status, m.edited, m.deleted,
 	md.mime, md.size, md.status, md.file_name, md.duration,
 	md.width, md.height, md.is_ptt, md.is_animated, md.thumb_path
@@ -150,6 +161,8 @@ FROM messages m
 LEFT JOIN contacts ct ON ct.jid = m.sender_jid
 LEFT JOIN local_overrides lo ON lo.jid = m.sender_jid
 LEFT JOIN media md ON md.chat_id = m.chat_id AND md.message_id = m.id
+LEFT JOIN messages rm ON rm.chat_id = m.chat_id AND rm.id = m.reply_to_id
+LEFT JOIN media rmd ON rmd.chat_id = m.chat_id AND rmd.message_id = m.reply_to_id
 WHERE m.chat_id = ?
   AND ((m.timestamp < ?) OR (m.timestamp = ? AND m.id < ?))
 ORDER BY m.timestamp DESC, m.id DESC
@@ -190,7 +203,11 @@ SELECT
 	m.id, m.chat_id, m.sender_jid,
 	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
 	m.from_me, m.timestamp, m.msg_type, m.body,
-	m.reply_to_id, m.reply_to_sender, m.reply_to_preview,
+	m.reply_to_id, m.reply_to_sender,
+	CASE WHEN rm.id IS NOT NULL AND rm.deleted = 0 AND rm.body != '' THEN rm.body ELSE m.reply_to_preview END,
+	COALESCE(rm.msg_type, ''),
+	CASE WHEN COALESCE(rmd.thumb_path, '') != '' THEN 1 ELSE 0 END,
+	COALESCE(rmd.status, ''),
 	m.status, m.edited, m.deleted,
 	md.mime, md.size, md.status, md.file_name, md.duration,
 	md.width, md.height, md.is_ptt, md.is_animated, md.thumb_path
@@ -198,6 +215,8 @@ FROM messages m
 LEFT JOIN contacts ct ON ct.jid = m.sender_jid
 LEFT JOIN local_overrides lo ON lo.jid = m.sender_jid
 LEFT JOIN media md ON md.chat_id = m.chat_id AND md.message_id = m.id
+LEFT JOIN messages rm ON rm.chat_id = m.chat_id AND rm.id = m.reply_to_id
+LEFT JOIN media rmd ON rmd.chat_id = m.chat_id AND rmd.message_id = m.reply_to_id
 WHERE m.chat_id = ? AND m.id = ?;
 `, chatID, msgID)
 	m, err := scanMessageWithMedia(row)
@@ -208,7 +227,10 @@ WHERE m.chat_id = ? AND m.id = ?;
 		return nil, fmt.Errorf("get message: %w", err)
 	}
 	rxns, rErr := s.ListReactionsForMessage(ctx, chatID, msgID)
-	if rErr == nil && len(rxns) > 0 {
+	if rErr != nil {
+		return nil, rErr
+	}
+	if len(rxns) > 0 {
 		m.Reactions = rxns
 	}
 	return &m, nil
@@ -220,25 +242,27 @@ type rowScanner interface {
 
 func scanMessageWithMedia(sc rowScanner) (Message, error) {
 	var (
-		m          Message
-		fromMe     int
-		edited     int
-		deleted    int
-		mdMime     sql.NullString
-		mdSize     sql.NullInt64
-		mdStatus   sql.NullString
-		mdFileName sql.NullString
-		mdDuration sql.NullInt64
-		mdWidth    sql.NullInt64
-		mdHeight   sql.NullInt64
-		mdIsPTT    sql.NullInt64
-		mdIsAnim   sql.NullInt64
-		mdThumb    sql.NullString
+		m            Message
+		fromMe       int
+		edited       int
+		deleted      int
+		replyHasThmb int
+		mdMime       sql.NullString
+		mdSize       sql.NullInt64
+		mdStatus     sql.NullString
+		mdFileName   sql.NullString
+		mdDuration   sql.NullInt64
+		mdWidth      sql.NullInt64
+		mdHeight     sql.NullInt64
+		mdIsPTT      sql.NullInt64
+		mdIsAnim     sql.NullInt64
+		mdThumb      sql.NullString
 	)
 	if err := sc.Scan(
 		&m.ID, &m.ChatID, &m.SenderJID, &m.SenderName,
 		&fromMe, &m.Timestamp, &m.Type, &m.Body,
 		&m.ReplyToID, &m.ReplyToSender, &m.ReplyToPreview,
+		&m.ReplyToType, &replyHasThmb, &m.ReplyToMediaStatus,
 		&m.Status, &edited, &deleted,
 		&mdMime, &mdSize, &mdStatus, &mdFileName, &mdDuration,
 		&mdWidth, &mdHeight, &mdIsPTT, &mdIsAnim, &mdThumb,
@@ -248,6 +272,7 @@ func scanMessageWithMedia(sc rowScanner) (Message, error) {
 	m.FromMe = fromMe != 0
 	m.Edited = edited != 0
 	m.Deleted = deleted != 0
+	m.ReplyToHasThumb = replyHasThmb != 0
 	if mdStatus.Valid {
 		m.Media = &MessageMedia{
 			Mime:       mdMime.String,
@@ -377,7 +402,8 @@ ORDER BY c.hidden ASC, c.pinned DESC, c.last_message_ts DESC, c.id DESC
 LIMIT ?;
 `, limit)
 	} else {
-		pattern := "%" + query + "%"
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(query)
+		pattern := "%" + escaped + "%"
 		rows, err = s.db.QueryContext(ctx, `
 SELECT
 	c.id,
@@ -396,11 +422,11 @@ SELECT
 FROM chats c
 LEFT JOIN contacts ct ON ct.jid = c.id
 LEFT JOIN local_overrides lo ON lo.jid = c.id
-WHERE lo.custom_name LIKE ? COLLATE NOCASE
-   OR c.name LIKE ? COLLATE NOCASE
-   OR ct.full_name LIKE ? COLLATE NOCASE
-   OR ct.push_name LIKE ? COLLATE NOCASE
-   OR c.id LIKE ? COLLATE NOCASE
+WHERE lo.custom_name LIKE ? ESCAPE '\' COLLATE NOCASE
+   OR c.name LIKE ? ESCAPE '\' COLLATE NOCASE
+   OR ct.full_name LIKE ? ESCAPE '\' COLLATE NOCASE
+   OR ct.push_name LIKE ? ESCAPE '\' COLLATE NOCASE
+   OR c.id LIKE ? ESCAPE '\' COLLATE NOCASE
 ORDER BY c.hidden ASC, c.pinned DESC, c.last_message_ts DESC, c.id DESC
 LIMIT ?;
 `, pattern, pattern, pattern, pattern, pattern, limit)
@@ -436,13 +462,13 @@ SELECT
 	return st, nil
 }
 
-// TotalUnread returns the total unread message count across non-archived chats.
+// TotalUnread returns the total unread message count across visible, non-archived chats.
 func (s *Store) TotalUnread(ctx context.Context) (int, error) {
 	var total int
 	err := s.db.QueryRowContext(ctx, `
 SELECT COALESCE(SUM(unread_count), 0)
 FROM chats
-WHERE archived = 0 AND unread_count > 0;
+WHERE archived = 0 AND hidden = 0 AND unread_count > 0;
 `).Scan(&total)
 	if err != nil {
 		return 0, fmt.Errorf("total unread: %w", err)

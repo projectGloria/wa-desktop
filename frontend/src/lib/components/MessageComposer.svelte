@@ -6,6 +6,7 @@
   import { chatsStore } from '../stores/chats.svelte'
   import { connection } from '../stores/connection.svelte'
   import { replyAuthorFallback, senderColor } from '../utils/format'
+  import LinkPreviewCard from './LinkPreviewCard.svelte'
 
   let failedPreviews = $state<Record<string, boolean>>({})
   let previewAttempts = $state<Record<string, number>>({})
@@ -15,12 +16,14 @@
   let recordingChat: string | null = null
   let voiceSeconds = $state(0)
   let voiceTimer: ReturnType<typeof setInterval> | undefined
+  let finishTimer: ReturnType<typeof setTimeout> | undefined
 
   function discardVoice() {
     const previous = recorder
     const opening = voiceState === 'starting'
     recorder = null
     clearInterval(voiceTimer)
+    clearTimeout(finishTimer)
     voiceFile = null
     recordingChat = null
     voiceState = 'idle'
@@ -41,6 +44,7 @@
       recorder = current
       current.ondataavailable = bytes => {
         if (!current || current !== recorder) return
+        clearTimeout(finishTimer)
         voiceFile = new File([bytes], 'voice.ogg', { type: 'audio/ogg' })
         voiceState = 'ready'
         recorder = null
@@ -64,6 +68,13 @@
     if (voiceState === 'recording') {
       voiceState = 'finishing'
       clearInterval(voiceTimer)
+      clearTimeout(finishTimer)
+      finishTimer = setTimeout(() => {
+        if (voiceState === 'finishing') {
+          chatsStore.sendError = 'Voice recording produced no audio data.'
+          discardVoice()
+        }
+      }, 2000)
       recorder?.stop()
       return
     }
@@ -89,11 +100,17 @@
   let text = $state('')
   let textareaEl = $state<HTMLTextAreaElement | null>(null)
   let previewUrl = $state<string | null>(null)
+  let composerLinkURL = $state<string | null>(null)
+  let composerLinkDismissed = $state(false)
+  let linkDetectTimer: ReturnType<typeof setTimeout> | null = null
+
+  const COMPOSER_URL_RE = /\b(?:https?:\/\/|www\.)[^\s<>"'\)\]]+/i
 
   let lastTypingSentAt = 0
   let isComposing = false
   let stopTypingTimer: ReturnType<typeof setTimeout> | null = null
   let prevChatId: string | null = null
+  const drafts = new Map<string, string>()
 
   let submitting = $state(false)
   let online = $derived(connection.status.state === 'online')
@@ -126,7 +143,7 @@
     if (isComposing && chatId) {
       isComposing = false
       lastTypingSentAt = 0
-      void sendTyping(chatId, false)
+      void sendTyping(chatId, false).catch(() => {})
     }
   }
 
@@ -137,7 +154,7 @@
     if (!isComposing || now - lastTypingSentAt > 4000) {
       isComposing = true
       lastTypingSentAt = now
-      void sendTyping(chatId, true)
+      void sendTyping(chatId, true).catch(() => {})
     }
     if (stopTypingTimer) clearTimeout(stopTypingTimer)
     stopTypingTimer = setTimeout(() => {
@@ -159,14 +176,30 @@
     const payload = text
     const chatId = chatsStore.activeChatId
     const hasFile = chatsStore.pendingAttachment !== null
+
+    if (!hasFile) {
+      const replyId = chatsStore.replyTo?.id ?? ''
+      text = ''
+      if (chatId) drafts.delete(chatId)
+      if (chatsStore.replyTo) chatsStore.setReplyTo(null)
+      composerLinkURL = null
+      composerLinkDismissed = false
+      stopTyping(chatId)
+      queueMicrotask(() => {
+        resizeTextarea()
+        textareaEl?.focus()
+      })
+      void chatsStore.sendText(payload, replyId)
+      return
+    }
+
     submitting = true
     stopTyping(chatId)
     try {
-      const sent = hasFile
-        ? await chatsStore.sendPendingAttachment(payload)
-        : await chatsStore.sendText(payload)
+      const sent = await chatsStore.sendPendingAttachment(payload)
       if (sent && chatsStore.activeChatId === chatId && text === payload) {
         text = ''
+        if (chatId) drafts.delete(chatId)
         queueMicrotask(resizeTextarea)
       }
     } finally {
@@ -226,16 +259,52 @@
     }
   })
 
-  // Reset typing state on chat switch and focus input when reply is chosen
+  // Reset typing/voice/favorites and save/restore draft text on chat switch
   $effect(() => {
     const current = chatsStore.activeChatId
     if (prevChatId && prevChatId !== current) {
+      if (text.trim()) {
+        drafts.set(prevChatId, text)
+      } else {
+        drafts.delete(prevChatId)
+      }
+      text = current ? (drafts.get(current) ?? '') : ''
+      favorites = null
       discardVoice()
       stopTyping(prevChatId)
+      queueMicrotask(resizeTextarea)
     }
     prevChatId = current
     return () => {
       stopTyping(current)
+    }
+  })
+
+  $effect(() => {
+    const val = text
+    if (linkDetectTimer) {
+      clearTimeout(linkDetectTimer)
+      linkDetectTimer = null
+    }
+    const match = val.match(COMPOSER_URL_RE)
+    const found = match ? match[0].replace(/[.,;:!?]+$/, '') : null
+    if (!found) {
+      composerLinkURL = null
+      composerLinkDismissed = false
+      return
+    }
+    if (found !== composerLinkURL) {
+      composerLinkDismissed = false
+    }
+    linkDetectTimer = setTimeout(() => {
+      linkDetectTimer = null
+      composerLinkURL = found
+    }, 250)
+    return () => {
+      if (linkDetectTimer) {
+        clearTimeout(linkDetectTimer)
+        linkDetectTimer = null
+      }
     }
   })
 
@@ -296,14 +365,30 @@
     </div>
   {/if}
 
+  {#if composerLinkURL && !composerLinkDismissed && !chatsStore.pendingAttachment}
+    <div class="link-preview-bar">
+      <div class="link-preview-inner">
+        <LinkPreviewCard url={composerLinkURL} compact />
+      </div>
+      <button
+        type="button"
+        class="reply-close"
+        aria-label="Dismiss link preview"
+        onclick={() => (composerLinkDismissed = true)}
+      >
+        ×
+      </button>
+    </div>
+  {/if}
+
   {#if favorites}
     <section class="favorites" aria-label="Favorite stickers">
       <strong>Favorite stickers</strong>
-      <button type="button" onclick={() => { favorites = null; void chatsStore.sendSticker() }}>Choose WebP file?</button>
-      <button type="button" aria-label="Close stickers" onclick={() => favorites = null}>?</button>
+      <button type="button" onclick={() => { favorites = null; void chatsStore.sendSticker() }}>Choose WebP file…</button>
+      <button type="button" aria-label="Close stickers" onclick={() => favorites = null}>×</button>
       <div class="sticker-grid">
         {#await favorites}
-          <span>Loading favorites?</span>
+          <span>Loading favorites…</span>
         {:then ids}
           {#each ids as id}
             {#if failedPreviews[id]}
@@ -321,7 +406,7 @@
             <span>No favorite stickers synced.</span>
           {/each}
         {:catch}
-          <button type="button" onclick={() => favorites = listFavoriteStickers()}>Couldn?t load favorites. Retry</button>
+          <button type="button" onclick={() => favorites = listFavoriteStickers()}>Couldn’t load favorites. Retry</button>
         {/await}
       </div>
     </section>
@@ -353,7 +438,7 @@
       onkeydown={handleKeydown}
       onpaste={handlePaste}
       rows="1"
-      disabled={submitting || !online || chatsStore.uploadingMedia}
+      disabled={!online || chatsStore.uploadingMedia}
       placeholder={online
         ? hasAttachment
           ? 'Add a caption (optional)…'
@@ -362,7 +447,7 @@
     ></textarea>
 
     {#if voiceState !== 'idle'}
-      <span>{voiceState === 'starting' ? 'Opening mic?' : voiceState === 'ready' ? 'Voice message ready' : 'Recording'} {Math.floor(voiceSeconds / 60)}:{String(voiceSeconds % 60).padStart(2, '0')}</span>
+      <span>{voiceState === 'starting' ? 'Opening mic…' : voiceState === 'ready' ? 'Voice message ready' : 'Recording'} {Math.floor(voiceSeconds / 60)}:{String(voiceSeconds % 60).padStart(2, '0')}</span>
     {/if}
     <button type="button" class="attach-btn"
       title={voiceState === 'idle' ? 'Record voice message' : 'Discard recording'}
@@ -373,7 +458,7 @@
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
           <rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5m-4 0h8"/>
         </svg>
-      {:else}?{/if}
+      {:else}×{/if}
     </button>
     <button
       type="button"
@@ -577,5 +662,19 @@
   .send-btn:disabled {
     opacity: 0.4;
     cursor: default;
+  }
+
+  .link-preview-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-top: 1px solid var(--border-subtle);
+    background-color: var(--bg-panel);
+  }
+
+  .link-preview-inner {
+    flex: 1;
+    min-width: 0;
   }
 </style>

@@ -8,10 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -68,8 +69,13 @@ type Manager struct {
 	backend Backend
 	onEvent func(MediaEvent)
 	httpCli *http.Client
+	handler http.Handler
+
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
 
 	mu        sync.Mutex
+	evictMu   sync.Mutex
 	inFlight  map[string]*inFlightCall
 	avatarNeg map[string]time.Time
 	avatarSem chan struct{}
@@ -95,7 +101,8 @@ func NewManager(baseDir string, st *store.Store, maxBytes int64, onEvent func(Me
 			return nil, fmt.Errorf("create media cache dir %s: %w", d, err)
 		}
 	}
-	return &Manager{
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+	m := &Manager{
 		baseDir:         baseDir,
 		filesDir:        filesDir,
 		thumbsDir:       thumbsDir,
@@ -105,10 +112,21 @@ func NewManager(baseDir string, st *store.Store, maxBytes int64, onEvent func(Me
 		store:           st,
 		onEvent:         onEvent,
 		httpCli:         &http.Client{Timeout: 15 * time.Second},
+		lifeCtx:         lifeCtx,
+		lifeCancel:      lifeCancel,
 		inFlight:        make(map[string]*inFlightCall),
 		avatarNeg:       make(map[string]time.Time),
 		avatarSem:       make(chan struct{}, maxAvatarConcurrency),
-	}, nil
+	}
+	m.handler = m.buildHandler()
+	return m, nil
+}
+
+// Close cancels any in-flight background media or avatar fetches.
+func (m *Manager) Close() {
+	if m.lifeCancel != nil {
+		m.lifeCancel()
+	}
 }
 
 // SetBackend attaches the WhatsApp backend once initialized.
@@ -133,9 +151,19 @@ func (m *Manager) SaveThumbnail(chatID, msgID string, jpegBytes []byte) (string,
 	if _, err := os.Stat(dst); err == nil {
 		return dst, nil
 	}
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, jpegBytes, 0o600); err != nil {
-		return "", fmt.Errorf("write thumbnail temp: %w", err)
+	tmpFile, err := os.CreateTemp(m.thumbsDir, ".tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("create thumbnail temp: %w", err)
+	}
+	tmp := tmpFile.Name()
+	_, writeErr := tmpFile.Write(jpegBytes)
+	closeErr := tmpFile.Close()
+	if writeErr != nil || closeErr != nil {
+		_ = os.Remove(tmp)
+		if writeErr != nil {
+			return "", fmt.Errorf("write thumbnail temp: %w", writeErr)
+		}
+		return "", fmt.Errorf("close thumbnail temp: %w", closeErr)
 	}
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
@@ -154,11 +182,11 @@ func (m *Manager) StoreLocalFile(chatID, msgID, srcPath, mimeType string) (strin
 	}
 	defer func() { _ = src.Close() }()
 
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	out, err := os.CreateTemp(m.filesDir, ".tmp-*")
 	if err != nil {
 		return "", 0, fmt.Errorf("create cached file: %w", err)
 	}
+	tmp := out.Name()
 	n, copyErr := io.Copy(out, src)
 	closeErr := out.Close()
 	if copyErr != nil {
@@ -173,6 +201,7 @@ func (m *Manager) StoreLocalFile(chatID, msgID, srcPath, mimeType string) (strin
 		_ = os.Remove(tmp)
 		return "", 0, fmt.Errorf("commit cached file: %w", err)
 	}
+	go m.evictIfNeeded()
 	return dst, n, nil
 }
 
@@ -213,19 +242,29 @@ func (m *Manager) EnsureDownloaded(ctx context.Context, chatID, msgID string) (s
 	m.inFlight[key] = call
 	m.mu.Unlock()
 
-	path, dlErr := m.downloadOnce(ctx, item)
+	go func() {
+		dlCtx, cancel := context.WithTimeout(m.opCtx(), 60*time.Second)
+		defer cancel()
+		path, dlErr := m.downloadOnce(dlCtx, item)
 
-	m.mu.Lock()
-	call.path = path
-	call.err = dlErr
-	close(call.done)
-	delete(m.inFlight, key)
-	m.mu.Unlock()
+		m.mu.Lock()
+		call.path = path
+		call.err = dlErr
+		close(call.done)
+		delete(m.inFlight, key)
+		m.mu.Unlock()
 
-	if dlErr == nil {
-		go m.evictIfNeeded()
+		if dlErr == nil {
+			go m.evictIfNeeded()
+		}
+	}()
+
+	select {
+	case <-call.done:
+		return call.path, call.err
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
-	return path, dlErr
 }
 
 func (m *Manager) downloadOnce(ctx context.Context, item *store.MediaWithType) (string, error) {
@@ -242,11 +281,11 @@ func (m *Manager) downloadOnce(ctx context.Context, item *store.MediaWithType) (
 	m.emit(MediaEvent{ChatID: rec.ChatID, MessageID: rec.MessageID, Status: "downloading"})
 
 	dst := m.filePathFor(rec.ChatID, rec.MessageID, rec.Mime)
-	tmp := dst + ".part"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o600)
+	f, err := os.CreateTemp(m.filesDir, ".part-*")
 	if err != nil {
 		return "", m.failDownload(ctx, rec, fmt.Errorf("create temp media file: %w", err))
 	}
+	tmp := f.Name()
 
 	dlErr := backend.DownloadMediaToFile(ctx, item.MsgType, rec, f)
 	info, statErr := f.Stat()
@@ -263,6 +302,7 @@ func (m *Manager) downloadOnce(ctx context.Context, item *store.MediaWithType) (
 		_ = os.Remove(tmp)
 		return "", m.failDownload(ctx, rec, fmt.Errorf("commit media file: %w", err))
 	}
+	ApplyMOTW(dst)
 
 	var size int64
 	if statErr == nil && info != nil {
@@ -330,16 +370,25 @@ func (m *Manager) EnsureAvatar(ctx context.Context, jid string) (string, error) 
 	m.inFlight[key] = call
 	m.mu.Unlock()
 
-	path, err := m.fetchAvatarOnce(ctx, jid, dst)
+	go func() {
+		avCtx, cancel := context.WithTimeout(m.opCtx(), 20*time.Second)
+		defer cancel()
+		path, err := m.fetchAvatarOnce(avCtx, jid, dst)
 
-	m.mu.Lock()
-	call.path = path
-	call.err = err
-	close(call.done)
-	delete(m.inFlight, key)
-	m.mu.Unlock()
+		m.mu.Lock()
+		call.path = path
+		call.err = err
+		close(call.done)
+		delete(m.inFlight, key)
+		m.mu.Unlock()
+	}()
 
-	return path, err
+	select {
+	case <-call.done:
+		return call.path, call.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }
 
 type fullAvatarBackend interface {
@@ -390,14 +439,29 @@ func (m *Manager) EnsureAvatarFull(ctx context.Context, jid string) (string, err
 	m.inFlight[key] = call
 	m.mu.Unlock()
 
-	path, err := m.fetchAvatarURLToFile(ctx, fb.GetFullProfilePictureURL, jid, dst, false)
+	go func() {
+		avCtx, cancel := context.WithTimeout(m.opCtx(), 20*time.Second)
+		defer cancel()
+		path, err := m.fetchAvatarURLToFile(avCtx, fb.GetFullProfilePictureURL, jid, dst, false)
 
-	m.mu.Lock()
-	call.path = path
-	call.err = err
-	close(call.done)
-	delete(m.inFlight, key)
-	m.mu.Unlock()
+		m.mu.Lock()
+		call.path = path
+		call.err = err
+		close(call.done)
+		delete(m.inFlight, key)
+		m.mu.Unlock()
+	}()
+
+	var (
+		path string
+		err  error
+	)
+	select {
+	case <-call.done:
+		path, err = call.path, call.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 
 	if err == nil && path != "" {
 		return path, nil
@@ -427,7 +491,10 @@ func (m *Manager) fetchAvatarURLToFile(
 	}
 
 	url, err := getURL(ctx, jid)
-	if err != nil || url == "" {
+	if err != nil {
+		return "", err
+	}
+	if url == "" {
 		if cacheNeg {
 			m.mu.Lock()
 			m.avatarNeg[jid] = time.Now().Add(avatarNegTTL)
@@ -445,7 +512,7 @@ func (m *Manager) fetchAvatarURLToFile(
 		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
 		if cacheNeg {
 			m.mu.Lock()
 			m.avatarNeg[jid] = time.Now().Add(avatarNegTTL)
@@ -453,13 +520,17 @@ func (m *Manager) fetchAvatarURLToFile(
 		}
 		return "", nil
 	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("avatar fetch http %d", resp.StatusCode)
+	}
 
-	tmp := dst + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	const maxAvatarBytes = 4 << 20
+	f, err := os.CreateTemp(m.avatarDir, ".tmp-*")
 	if err != nil {
 		return "", err
 	}
-	_, copyErr := io.Copy(f, io.LimitReader(resp.Body, 4<<20))
+	tmp := f.Name()
+	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, maxAvatarBytes+1))
 	closeErr := f.Close()
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(tmp)
@@ -467,6 +538,10 @@ func (m *Manager) fetchAvatarURLToFile(
 			return "", copyErr
 		}
 		return "", closeErr
+	}
+	if n > maxAvatarBytes {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("avatar image exceeds %d bytes", maxAvatarBytes)
 	}
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
@@ -488,9 +563,10 @@ func (m *Manager) SetCustomAvatar(ctx context.Context, jid, srcPath string) (str
 		ext = ".jpg"
 	}
 
+	var prevPath string
 	if m.store != nil {
 		if prev, err := m.store.GetLocalOverride(ctx, jid); err == nil && prev != nil && prev.AvatarPath != "" {
-			_ = os.Remove(prev.AvatarPath)
+			prevPath = prev.AvatarPath
 		}
 	}
 
@@ -501,12 +577,13 @@ func (m *Manager) SetCustomAvatar(ctx context.Context, jid, srcPath string) (str
 	}
 	defer func() { _ = src.Close() }()
 
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	const maxCustomAvatarBytes = 10 << 20
+	out, err := os.CreateTemp(m.customAvatarDir, ".tmp-*")
 	if err != nil {
 		return "", fmt.Errorf("create custom avatar: %w", err)
 	}
-	_, copyErr := io.Copy(out, io.LimitReader(src, 10<<20))
+	tmp := out.Name()
+	n, copyErr := io.Copy(out, io.LimitReader(src, maxCustomAvatarBytes+1))
 	closeErr := out.Close()
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(tmp)
@@ -514,6 +591,10 @@ func (m *Manager) SetCustomAvatar(ctx context.Context, jid, srcPath string) (str
 			return "", fmt.Errorf("copy custom avatar: %w", copyErr)
 		}
 		return "", fmt.Errorf("close custom avatar: %w", closeErr)
+	}
+	if n > maxCustomAvatarBytes {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("custom avatar exceeds %d MB limit", maxCustomAvatarBytes>>20)
 	}
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
@@ -523,6 +604,9 @@ func (m *Manager) SetCustomAvatar(ctx context.Context, jid, srcPath string) (str
 		if err := m.store.SetLocalAvatarPath(ctx, jid, dst); err != nil {
 			return "", err
 		}
+	}
+	if prevPath != "" && prevPath != dst {
+		_ = os.Remove(prevPath)
 	}
 	return dst, nil
 }
@@ -562,9 +646,19 @@ func (m *Manager) CacheAvatarBytes(jid string, data []byte) {
 	}
 	for _, prefix := range []string{"avatar", "avatar-full"} {
 		dst := filepath.Join(m.avatarDir, mediaHash(prefix, jid)+".jpg")
-		tmp := dst + ".tmp"
-		if err := os.WriteFile(tmp, data, 0o600); err == nil {
-			_ = os.Rename(tmp, dst)
+		tmpFile, err := os.CreateTemp(m.avatarDir, ".tmp-*")
+		if err != nil {
+			continue
+		}
+		tmp := tmpFile.Name()
+		_, wErr := tmpFile.Write(data)
+		cErr := tmpFile.Close()
+		if wErr != nil || cErr != nil {
+			_ = os.Remove(tmp)
+			continue
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			_ = os.Remove(tmp)
 		}
 	}
 	m.mu.Lock()
@@ -591,7 +685,10 @@ func (m *Manager) currentMaxBytes() int64 {
 
 // evictIfNeeded removes least-recently-used media files when total cache size exceeds maxBytes.
 func (m *Manager) evictIfNeeded() {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	m.evictMu.Lock()
+	defer m.evictMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(m.opCtx(), 15*time.Second)
 	defer cancel()
 
 	records, err := m.store.ListReadyMediaLRU(ctx)
@@ -601,10 +698,12 @@ func (m *Manager) evictIfNeeded() {
 	}
 
 	maxBytes := m.currentMaxBytes()
-	var total int64
+	var filesTotal int64
 	for _, r := range records {
-		total += r.Size
+		filesTotal += r.Size
 	}
+	auxTotal := dirSizeBytes(m.thumbsDir) + dirSizeBytes(m.avatarDir)
+	total := filesTotal + auxTotal
 	if total <= maxBytes {
 		return
 	}
@@ -625,6 +724,13 @@ func (m *Manager) evictIfNeeded() {
 			continue
 		}
 		total -= r.Size
+	}
+
+	if total > target {
+		total -= evictOldestFiles(m.avatarDir, total-target)
+	}
+	if total > target {
+		evictOldestFiles(m.thumbsDir, total-target)
 	}
 }
 
@@ -702,30 +808,126 @@ func mediaHash(a, b string) string {
 	return hex.EncodeToString(h[:16])
 }
 
+var safeExtensions = map[string]string{
+	"image/jpeg":                                                   ".jpg",
+	"image/jpg":                                                    ".jpg",
+	"image/png":                                                    ".png",
+	"image/webp":                                                   ".webp",
+	"image/gif":                                                    ".gif",
+	"image/bmp":                                                    ".bmp",
+	"image/heic":                                                   ".heic",
+	"image/heif":                                                   ".heif",
+	"video/mp4":                                                    ".mp4",
+	"video/webm":                                                   ".webm",
+	"video/quicktime":                                              ".mov",
+	"video/3gpp":                                                   ".3gp",
+	"audio/ogg":                                                    ".ogg",
+	"audio/opus":                                                   ".opus",
+	"audio/mpeg":                                                   ".mp3",
+	"audio/mp4":                                                    ".m4a",
+	"audio/aac":                                                    ".aac",
+	"audio/wav":                                                    ".wav",
+	"audio/x-wav":                                                  ".wav",
+	"audio/amr":                                                    ".amr",
+	"application/pdf":                                              ".pdf",
+	"text/plain":                                                   ".txt",
+	"text/csv":                                                     ".csv",
+	"application/json":                                             ".json",
+	"application/zip":                                              ".zip",
+	"application/msword":                                           ".doc",
+	"application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+	"application/vnd.ms-excel":                                     ".xls",
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":       ".xlsx",
+	"application/vnd.ms-powerpoint":                                ".ppt",
+	"application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+}
+
 func extFromMime(mimeType string) string {
-	base := strings.TrimSpace(strings.Split(mimeType, ";")[0])
-	switch strings.ToLower(base) {
-	case "image/jpeg":
-		return ".jpg"
-	case "image/png":
-		return ".png"
-	case "image/webp":
-		return ".webp"
-	case "image/gif":
-		return ".gif"
-	case "video/mp4":
-		return ".mp4"
-	case "audio/ogg":
-		return ".ogg"
-	case "audio/mpeg":
-		return ".mp3"
-	case "audio/mp4":
-		return ".m4a"
-	case "application/pdf":
-		return ".pdf"
-	}
-	if exts, err := mime.ExtensionsByType(base); err == nil && len(exts) > 0 {
-		return exts[0]
+	base := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+	if ext, ok := safeExtensions[base]; ok {
+		return ext
 	}
 	return ".bin"
+}
+
+func (m *Manager) opCtx() context.Context {
+	if m.lifeCtx != nil {
+		return m.lifeCtx
+	}
+	return context.Background()
+}
+
+// RemoveFiles best-effort deletes orphaned media/thumbnail files from disk.
+func RemoveFiles(paths ...string) {
+	for _, p := range paths {
+		if p != "" {
+			_ = os.Remove(p)
+		}
+	}
+}
+
+// ApplyMOTW writes a Windows Mark-of-the-Web Zone.Identifier ADS so OS launches treat cached downloads as internet-originated.
+func ApplyMOTW(path string) {
+	if goruntime.GOOS != "windows" || path == "" {
+		return
+	}
+	_ = os.WriteFile(path+":Zone.Identifier", []byte("[ZoneTransfer]\r\nZoneId=3\r\n"), 0o600)
+}
+
+func dirSizeBytes(dir string) int64 {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	var sum int64
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			sum += info.Size()
+		}
+	}
+	return sum
+}
+
+func evictOldestFiles(dir string, needed int64) int64 {
+	if needed <= 0 {
+		return 0
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	type fileEntry struct {
+		path    string
+		size    int64
+		modTime time.Time
+	}
+	files := make([]fileEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".tmp-") {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			files = append(files, fileEntry{
+				path:    filepath.Join(dir, e.Name()),
+				size:    info.Size(),
+				modTime: info.ModTime(),
+			})
+		}
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].modTime.Before(files[j].modTime)
+	})
+	var freed int64
+	for _, f := range files {
+		if freed >= needed {
+			break
+		}
+		if err := os.Remove(f.path); err == nil {
+			freed += f.size
+		}
+	}
+	return freed
 }

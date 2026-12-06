@@ -151,3 +151,120 @@ func TestHiddenChatsAndLocalOverrides(t *testing.T) {
 		t.Fatalf("expected reverted name with avatar still set, got: %+v", ch)
 	}
 }
+
+func TestSecurityAndIntegrityFixes(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "cache.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	chatID := "c1@s.whatsapp.net"
+	msg := Message{ID: "m1", ChatID: chatID, SenderJID: chatID, FromMe: true, Timestamp: 100, Type: "text", Body: "secret", Status: "read"}
+	if err := st.UpsertMessage(ctx, msg, nil, false, msg.Body); err != nil {
+		t.Fatalf("UpsertMessage: %v", err)
+	}
+
+	// Status should not downgrade from read to sent.
+	if err := st.UpdateMessageStatus(ctx, chatID, "m1", "sent", 101); err != nil {
+		t.Fatalf("UpdateMessageStatus: %v", err)
+	}
+	got, err := st.GetMessage(ctx, chatID, "m1")
+	if err != nil || got == nil || got.Status != "read" {
+		t.Fatalf("expected status to remain 'read', got %+v (err=%v)", got, err)
+	}
+
+	// Revoked message body should not resurrect on re-delivery.
+	if err := st.MarkMessageDeleted(ctx, chatID, "m1"); err != nil {
+		t.Fatalf("MarkMessageDeleted: %v", err)
+	}
+	if err := st.UpsertMessage(ctx, msg, nil, false, msg.Body); err != nil {
+		t.Fatalf("re-upsert deleted message: %v", err)
+	}
+	got, _ = st.GetMessage(ctx, chatID, "m1")
+	if got == nil || !got.Deleted || got.Body != "" {
+		t.Fatalf("expected deleted message body to stay empty, got %+v", got)
+	}
+
+	// TotalUnread should exclude hidden chats.
+	hiddenChat := "hidden@s.whatsapp.net"
+	_ = st.UpsertMessage(ctx, Message{ID: "h1", ChatID: hiddenChat, SenderJID: hiddenChat, Timestamp: 200, Type: "text", Body: "hi"}, nil, false, "hi")
+	_ = st.SetChatHidden(ctx, hiddenChat, true)
+	if unread, err := st.TotalUnread(ctx); err != nil || unread != 0 {
+		t.Fatalf("expected TotalUnread=0 with hidden chat, got %d (err=%v)", unread, err)
+	}
+
+	// UpsertReaction should ignore older timestamps.
+	_ = st.UpsertReaction(ctx, chatID, "m1", "u1@s.whatsapp.net", "❤️", 200)
+	_ = st.UpsertReaction(ctx, chatID, "m1", "u1@s.whatsapp.net", "👍", 150)
+	rxns, _ := st.ListReactionsForMessage(ctx, chatID, "m1")
+	if len(rxns) != 1 || rxns[0].Emoji != "❤️" {
+		t.Fatalf("expected newer reaction preserved, got %+v", rxns)
+	}
+
+	// buildFTSQuery should strip NUL bytes and SearchChats should escape wildcards.
+	if q := buildFTSQuery("hello\x00world"); q != `"helloworld"*` {
+		t.Fatalf("unexpected FTS query: %q", q)
+	}
+	if res, err := st.SearchChats(ctx, "%", 10); err != nil || len(res) != 0 {
+		t.Fatalf("expected wildcard %% search to match 0 chats, got %d (err=%v)", len(res), err)
+	}
+}
+
+func TestUXFeaturesStore(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "cache.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	chatID := "grp@g.us"
+	// Original photo message + reply to it
+	orig := Message{ID: "p1", ChatID: chatID, SenderJID: "u1@s.whatsapp.net", Timestamp: 100, Type: "image", Body: "pic"}
+	origMedia := &MediaRecord{MessageID: "p1", ChatID: chatID, Mime: "image/jpeg", ThumbPath: "/tmp/p1.jpg", Status: "ready"}
+	if err := st.UpsertMessage(ctx, orig, origMedia, true, "[Photo] pic"); err != nil {
+		t.Fatalf("upsert orig: %v", err)
+	}
+	rep := Message{ID: "r1", ChatID: chatID, SenderJID: "u2@s.whatsapp.net", FromMe: true, Timestamp: 110, Type: "text", Body: "nice", ReplyToID: "p1", ReplyToPreview: "[Photo] pic", Status: "sent"}
+	if err := st.UpsertMessage(ctx, rep, nil, true, "nice"); err != nil {
+		t.Fatalf("upsert reply: %v", err)
+	}
+
+	gotRep, err := st.GetMessage(ctx, chatID, "r1")
+	if err != nil || gotRep == nil || gotRep.ReplyToType != "image" || !gotRep.ReplyToHasThumb {
+		t.Fatalf("expected ReplyToType=image & ReplyToHasThumb=true, got %+v (err=%v)", gotRep, err)
+	}
+
+	// Receipts & GetMessageInfo
+	if err := st.UpsertMessageReceipts(ctx, chatID, []string{"r1"}, "u1@s.whatsapp.net", "delivered", 115); err != nil {
+		t.Fatalf("upsert delivered: %v", err)
+	}
+	if err := st.UpsertMessageReceipts(ctx, chatID, []string{"r1"}, "u1@s.whatsapp.net", "read", 120); err != nil {
+		t.Fatalf("upsert read: %v", err)
+	}
+	_ = st.UpsertReaction(ctx, chatID, "r1", "u1@s.whatsapp.net", "🔥", 125)
+	info, err := st.GetMessageInfo(ctx, chatID, "r1")
+	if err != nil || info == nil || len(info.Receipts) != 1 || info.Receipts[0].DeliveredAt != 115 || info.Receipts[0].ReadAt != 120 || len(info.Reactions) != 1 {
+		t.Fatalf("unexpected GetMessageInfo: %+v (err=%v)", info, err)
+	}
+
+	// Link previews & ListChatMedia
+	if err := st.UpsertLinkPreview(ctx, LinkPreview{URL: "https://youtu.be/abc", Domain: "youtu.be", Title: "Video", FetchedAt: 200}); err != nil {
+		t.Fatalf("upsert link preview: %v", err)
+	}
+	lp, err := st.GetLinkPreview(ctx, "https://youtu.be/abc")
+	if err != nil || lp == nil || lp.Title != "Video" {
+		t.Fatalf("unexpected GetLinkPreview: %+v (err=%v)", lp, err)
+	}
+	_ = st.UpsertMessage(ctx, Message{ID: "l1", ChatID: chatID, SenderJID: "u1@s.whatsapp.net", Timestamp: 130, Type: "text", Body: "watch https://youtu.be/abc"}, nil, true, "watch")
+	links, err := st.ListChatMedia(ctx, chatID, "links", 10)
+	if err != nil || len(links) != 1 || links[0].ID != "l1" {
+		t.Fatalf("unexpected ListChatMedia(links): %+v (err=%v)", links, err)
+	}
+	mediaList, err := st.ListChatMedia(ctx, chatID, "media", 10)
+	if err != nil || len(mediaList) != 1 || mediaList[0].ID != "p1" {
+		t.Fatalf("unexpected ListChatMedia(media): %+v (err=%v)", mediaList, err)
+	}
+}

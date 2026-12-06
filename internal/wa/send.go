@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
 	"strings"
 	"time"
 
@@ -64,12 +65,7 @@ func (m *Manager) SendText(ctx context.Context, chatID, text, replyToID string) 
 	if err != nil {
 		return store.Message{}, err
 	}
-	waMsg := &waE2E.Message{Conversation: proto.String(text)}
-	if ctxInfo != nil {
-		waMsg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
-			Text: proto.String(text), ContextInfo: ctxInfo,
-		}}
-	}
+	waMsg := m.buildOutgoingTextMessage(ctx, text, ctxInfo)
 
 	if m.cache != nil {
 		isGroup := toJID.Server == types.GroupServer
@@ -86,7 +82,11 @@ func (m *Manager) SendText(ctx context.Context, chatID, text, replyToID string) 
 		log.Printf("wa: send message failed (chat=%s): %v", localMsg.ChatID, err)
 		localMsg.Status = "failed"
 		if m.cache != nil {
-			_ = m.cache.UpdateMessageStatus(ctx, localMsg.ChatID, localMsg.ID, "failed", 0)
+			updCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if uErr := m.cache.UpdateMessageStatus(updCtx, localMsg.ChatID, localMsg.ID, "failed", 0); uErr != nil {
+				log.Printf("wa: update failed message status failed: %v", uErr)
+			}
+			cancel()
 		}
 		if m.cb.OnReceipt != nil {
 			m.cb.OnReceipt(ReceiptEvent{ChatID: localMsg.ChatID, MessageIDs: []string{localMsg.ID}, Status: "failed"})
@@ -144,33 +144,82 @@ func (m *Manager) MarkChatRead(ctx context.Context, chatID string) error {
 	cli := m.client
 	m.mu.Unlock()
 
-	if cli != nil && cli.IsConnected() {
-		chatJID, parseErr := types.ParseJID(chatID)
-		if parseErr == nil {
-			limit := ch.UnreadCount
-			if limit > 50 {
-				limit = 50
+	if cli == nil || !cli.IsConnected() {
+		return errors.New("not connected to WhatsApp")
+	}
+
+	chatJID, parseErr := types.ParseJID(chatID)
+	if parseErr != nil {
+		return fmt.Errorf("invalid chat jid: %w", parseErr)
+	}
+
+	limit := ch.UnreadCount
+	if limit > 50 {
+		limit = 50
+	}
+	incoming, listErr := m.cache.ListRecentIncoming(ctx, chatID, limit)
+	if listErr == nil && len(incoming) > 0 {
+		// Group by sender JID as required by whatsmeow.Client.MarkRead for groups.
+		bySender := make(map[string][]types.MessageID)
+		for _, msg := range incoming {
+			bySender[msg.SenderJID] = append(bySender[msg.SenderJID], types.MessageID(msg.ID))
+		}
+		now := time.Now()
+		for senderStr, ids := range bySender {
+			var senderJID types.JID
+			if chatJID.Server == types.GroupServer {
+				if senderStr == "" {
+					continue
+				}
+				var sErr error
+				senderJID, sErr = types.ParseJID(senderStr)
+				if sErr != nil {
+					continue
+				}
 			}
-			incoming, listErr := m.cache.ListRecentIncoming(ctx, chatID, limit)
-			if listErr == nil && len(incoming) > 0 {
-				// Group by sender JID as required by whatsmeow.Client.MarkRead for groups.
-				bySender := make(map[string][]types.MessageID)
-				for _, msg := range incoming {
-					bySender[msg.SenderJID] = append(bySender[msg.SenderJID], types.MessageID(msg.ID))
-				}
-				now := time.Now()
-				for senderStr, ids := range bySender {
-					var senderJID types.JID
-					if chatJID.Server == types.GroupServer && senderStr != "" {
-						senderJID, _ = types.ParseJID(senderStr)
-					}
-					if err := cli.MarkRead(ctx, ids, now, chatJID, senderJID); err != nil {
-						log.Printf("wa: mark read failed (chat=%s): %v", chatID, err)
-					}
-				}
+			if err := cli.MarkRead(ctx, ids, now, chatJID, senderJID); err != nil {
+				log.Printf("wa: mark read failed (chat=%s): %v", chatID, err)
+				return fmt.Errorf("mark read: %w", err)
 			}
 		}
 	}
 
 	return m.cache.MarkChatRead(ctx, chatID)
+}
+
+var sendURLRe = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s<>"'\)\]]+`)
+
+func (m *Manager) buildOutgoingTextMessage(ctx context.Context, text string, ctxInfo *waE2E.ContextInfo) *waE2E.Message {
+	rawURL := strings.TrimRight(sendURLRe.FindString(text), ".,;:!?")
+	var lp *store.LinkPreview
+	var thumb []byte
+	if rawURL != "" && m.cb.FetchLinkPreview != nil {
+		lpCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		lp, thumb = m.cb.FetchLinkPreview(lpCtx, rawURL)
+		cancel()
+	}
+
+	if lp != nil && (lp.Title != "" || lp.Description != "") {
+		ext := &waE2E.ExtendedTextMessage{
+			Text:        proto.String(text),
+			MatchedText: proto.String(lp.URL),
+			Title:       proto.String(lp.Title),
+			PreviewType: waE2E.ExtendedTextMessage_NONE.Enum(),
+			ContextInfo: ctxInfo,
+		}
+		if lp.Description != "" {
+			ext.Description = proto.String(lp.Description)
+		}
+		if len(thumb) > 0 {
+			ext.JPEGThumbnail = thumb
+		}
+		return &waE2E.Message{ExtendedTextMessage: ext}
+	}
+
+	if ctxInfo != nil {
+		return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String(text), ContextInfo: ctxInfo,
+		}}
+	}
+	return &waE2E.Message{Conversation: proto.String(text)}
 }

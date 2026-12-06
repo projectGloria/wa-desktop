@@ -18,6 +18,14 @@ export function DownloadMedia(arg1, arg2) {
   return window['go']['main']['App']['DownloadMedia'](arg1, arg2);
 }
 
+export function FetchLinkPreview(arg1) {
+  return window['go']['main']['App']['FetchLinkPreview'](arg1);
+}
+
+export function ForwardMessage(arg1, arg2, arg3) {
+  return window['go']['main']['App']['ForwardMessage'](arg1, arg2, arg3);
+}
+
 export function GetCacheStats() {
   return window['go']['main']['App']['GetCacheStats']();
 }
@@ -38,6 +46,10 @@ export function GetContact(arg1) {
   return window['go']['main']['App']['GetContact'](arg1);
 }
 
+export function GetContactInfo(arg1) {
+  return window['go']['main']['App']['GetContactInfo'](arg1);
+}
+
 export function GetCurrentQR() {
   return window['go']['main']['App']['GetCurrentQR']();
 }
@@ -48,6 +60,10 @@ export function GetGroupInfo(arg1) {
 
 export function GetMediaCacheStats() {
   return window['go']['main']['App']['GetMediaCacheStats']();
+}
+
+export function GetMessageInfo(arg1, arg2) {
+  return window['go']['main']['App']['GetMessageInfo'](arg1, arg2);
 }
 
 export function GetMessages(arg1, arg2, arg3, arg4) {
@@ -74,6 +90,10 @@ export function IsWindowMaximised() {
   return window['go']['main']['App']['IsWindowMaximised']();
 }
 
+export function ListChatMedia(arg1, arg2, arg3) {
+  return window['go']['main']['App']['ListChatMedia'](arg1, arg2, arg3);
+}
+
 export function ListFavoriteStickers() {
   return window['go']['main']['App']['ListFavoriteStickers']();
 }
@@ -84,6 +104,10 @@ export function Logout() {
 
 export function MarkChatRead(arg1) {
   return window['go']['main']['App']['MarkChatRead'](arg1);
+}
+
+export function OpenExternalURL(arg1) {
+  return window['go']['main']['App']['OpenExternalURL'](arg1);
 }
 
 export function OpenMediaFile(arg1, arg2) {

@@ -104,6 +104,32 @@ export namespace store {
 	        this.updatedAt = source["updatedAt"];
 	    }
 	}
+	export class LinkPreview {
+	    url: string;
+	    domain: string;
+	    title: string;
+	    description?: string;
+	    siteName?: string;
+	    imageUrl?: string;
+	    hasImage?: boolean;
+	    fetchedAt: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new LinkPreview(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.url = source["url"];
+	        this.domain = source["domain"];
+	        this.title = source["title"];
+	        this.description = source["description"];
+	        this.siteName = source["siteName"];
+	        this.imageUrl = source["imageUrl"];
+	        this.hasImage = source["hasImage"];
+	        this.fetchedAt = source["fetchedAt"];
+	    }
+	}
 	export class Reaction {
 	    senderJid: string;
 	    emoji: string;
@@ -163,6 +189,9 @@ export namespace store {
 	    replyToSender?: string;
 	    replyToSenderName?: string;
 	    replyToPreview?: string;
+	    replyToType?: string;
+	    replyToHasThumb?: boolean;
+	    replyToMediaStatus?: string;
 	    status?: string;
 	    edited?: boolean;
 	    deleted?: boolean;
@@ -188,6 +217,9 @@ export namespace store {
 	        this.replyToSender = source["replyToSender"];
 	        this.replyToSenderName = source["replyToSenderName"];
 	        this.replyToPreview = source["replyToPreview"];
+	        this.replyToType = source["replyToType"];
+	        this.replyToHasThumb = source["replyToHasThumb"];
+	        this.replyToMediaStatus = source["replyToMediaStatus"];
 	        this.status = source["status"];
 	        this.edited = source["edited"];
 	        this.deleted = source["deleted"];
@@ -214,6 +246,90 @@ export namespace store {
 		    return a;
 		}
 	}
+	export class ReactionDetail {
+	    senderJid: string;
+	    displayName?: string;
+	    emoji: string;
+	    timestamp?: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new ReactionDetail(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.senderJid = source["senderJid"];
+	        this.displayName = source["displayName"];
+	        this.emoji = source["emoji"];
+	        this.timestamp = source["timestamp"];
+	    }
+	}
+	export class ReceiptDetail {
+	    userJid: string;
+	    displayName?: string;
+	    deliveredAt?: number;
+	    readAt?: number;
+	    playedAt?: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new ReceiptDetail(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.userJid = source["userJid"];
+	        this.displayName = source["displayName"];
+	        this.deliveredAt = source["deliveredAt"];
+	        this.readAt = source["readAt"];
+	        this.playedAt = source["playedAt"];
+	    }
+	}
+	export class MessageInfo {
+	    chatId: string;
+	    messageId: string;
+	    fromMe: boolean;
+	    timestamp: number;
+	    status?: string;
+	    edited?: boolean;
+	    receipts: ReceiptDetail[];
+	    reactions: ReactionDetail[];
+	
+	    static createFrom(source: any = {}) {
+	        return new MessageInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.chatId = source["chatId"];
+	        this.messageId = source["messageId"];
+	        this.fromMe = source["fromMe"];
+	        this.timestamp = source["timestamp"];
+	        this.status = source["status"];
+	        this.edited = source["edited"];
+	        this.receipts = this.convertValues(source["receipts"], ReceiptDetail);
+	        this.reactions = this.convertValues(source["reactions"], ReactionDetail);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
+	
 	
 	
 	export class SearchHit {
@@ -261,6 +377,60 @@ export namespace store {
 
 export namespace wa {
 	
+	export class ContactInfo {
+	    jid: string;
+	    displayName: string;
+	    customName?: string;
+	    pushName?: string;
+	    phone?: string;
+	    about?: string;
+	    verifiedName?: string;
+	    hasCustomAvatar?: boolean;
+	    isMuted?: boolean;
+	    muteUntil?: number;
+	    pinned?: number;
+	    archived?: boolean;
+	    commonGroups: store.Chat[];
+	
+	    static createFrom(source: any = {}) {
+	        return new ContactInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.jid = source["jid"];
+	        this.displayName = source["displayName"];
+	        this.customName = source["customName"];
+	        this.pushName = source["pushName"];
+	        this.phone = source["phone"];
+	        this.about = source["about"];
+	        this.verifiedName = source["verifiedName"];
+	        this.hasCustomAvatar = source["hasCustomAvatar"];
+	        this.isMuted = source["isMuted"];
+	        this.muteUntil = source["muteUntil"];
+	        this.pinned = source["pinned"];
+	        this.archived = source["archived"];
+	        this.commonGroups = this.convertValues(source["commonGroups"], store.Chat);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
 	export class GroupParticipantInfo {
 	    jid: string;
 	    name: string;

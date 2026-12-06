@@ -36,34 +36,56 @@ type App struct {
 	prefs   *desktop.PrefsStore
 	iconPNG []byte
 
-	mu       sync.Mutex
-	cache    *store.Store
-	mediaMgr *media.Manager
-	waMgr    *wa.Manager
-	tray     *desktop.Tray
-	initErr  string
+	mu           sync.Mutex
+	cache        *store.Store
+	mediaMgr     *media.Manager
+	waMgr        *wa.Manager
+	tray         *desktop.Tray
+	initErr      string
+	shuttingDown bool
 
-	uiMu          sync.RWMutex
-	activeChatID  string
-	windowVisible atomic.Bool
-	windowFocused atomic.Bool
-	notifReady    atomic.Bool
-	quitting      atomic.Bool
+	uiMu            sync.RWMutex
+	activeChatID    string
+	windowVisible   atomic.Bool
+	windowFocused   atomic.Bool
+	notifReady      atomic.Bool
+	quitting        atomic.Bool
+	pendingMaximise atomic.Bool
+	unreadCh        chan struct{}
 }
 
 // NewApp creates a new App instance.
 func NewApp(prefs *desktop.PrefsStore, iconPNG []byte, startHidden bool) *App {
 	a := &App{
-		prefs:   prefs,
-		iconPNG: iconPNG,
+		prefs:    prefs,
+		iconPNG:  iconPNG,
+		unreadCh: make(chan struct{}, 1),
 	}
 	a.windowVisible.Store(!startHidden)
 	a.windowFocused.Store(!startHidden)
+	if startHidden && prefs != nil && prefs.Get().WindowMaximised {
+		a.pendingMaximise.Store(true)
+	}
 	return a
 }
 
+func (a *App) getCtx() context.Context {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ctx
+}
+
+func (a *App) isShuttingDown() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.shuttingDown
+}
+
 func (a *App) startup(ctx context.Context) {
+	a.mu.Lock()
 	a.ctx = ctx
+	a.mu.Unlock()
+	go a.unreadWorker(ctx)
 	go a.initBackend()
 }
 
@@ -107,7 +129,7 @@ func (a *App) initBackend() {
 		},
 		OnMessage: func(e wa.MessageEvent) {
 			a.emit(eventWAMessage, e)
-			go a.refreshTrayUnread()
+			a.scheduleTrayUnread()
 			if e.Notify {
 				go a.maybeNotify(e)
 			}
@@ -126,17 +148,25 @@ func (a *App) initBackend() {
 		},
 		OnSync: func(e wa.SyncEvent) {
 			a.emit(eventWASync, e)
-			go a.refreshTrayUnread()
+			a.scheduleTrayUnread()
 		},
 		OnReaction: func(e wa.ReactionEvent) {
 			a.emit(eventWAReaction, e)
 		},
 		OnChatUpdate: func(e wa.ChatUpdateEvent) {
 			a.emit(eventWAChatUpdate, e)
-			go a.refreshTrayUnread()
+			a.scheduleTrayUnread()
 		},
-		SaveThumbnail: mediaMgr.SaveThumbnail,
-		StoreLocalFile: mediaMgr.StoreLocalFile,
+		SaveThumbnail:    mediaMgr.SaveThumbnail,
+		StoreLocalFile:   mediaMgr.StoreLocalFile,
+		EnsureDownloaded: mediaMgr.EnsureDownloaded,
+		FetchLinkPreview: func(ctx context.Context, rawURL string) (*store.LinkPreview, []byte) {
+			lp, err := mediaMgr.FetchLinkPreview(ctx, rawURL)
+			if err != nil || lp == nil {
+				return nil, nil
+			}
+			return lp, mediaMgr.ReadLinkThumbBytes(lp)
+		},
 		OnClearMedia: func() {
 			if err := mediaMgr.Clear(); err != nil {
 				log.Printf("app: clear media cache failed: %v", err)
@@ -152,22 +182,29 @@ func (a *App) initBackend() {
 	mediaMgr.SetBackend(mgr)
 
 	a.mu.Lock()
+	if a.shuttingDown {
+		a.mu.Unlock()
+		mediaMgr.Close()
+		mgr.Close()
+		_ = cache.Close()
+		return
+	}
 	a.cache = cache
 	a.mediaMgr = mediaMgr
 	a.waMgr = mgr
 	a.mu.Unlock()
 
 	a.emit(eventWAReady, true)
-	go a.refreshTrayUnread()
+	a.scheduleTrayUnread()
 
-	if err := mgr.Start(a.ctx); err != nil {
+	if err := mgr.Start(a.getCtx()); err != nil {
 		log.Printf("app: whatsapp start error: %v", err)
 	}
 }
 
 func (a *App) emit(eventName string, payload any) {
-	if a.ctx != nil {
-		runtime.EventsEmit(a.ctx, eventName, payload)
+	if ctx := a.getCtx(); ctx != nil {
+		runtime.EventsEmit(ctx, eventName, payload)
 	}
 }
 
@@ -184,7 +221,9 @@ func (a *App) failInit(err error) {
 
 func (a *App) shutdown(ctx context.Context) {
 	a.mu.Lock()
+	a.shuttingDown = true
 	mgr := a.waMgr
+	mediaMgr := a.mediaMgr
 	cache := a.cache
 	tray := a.tray
 	a.waMgr = nil
@@ -198,6 +237,9 @@ func (a *App) shutdown(ctx context.Context) {
 	}
 	if a.notifReady.Load() && ctx != nil {
 		runtime.CleanupNotifications(ctx)
+	}
+	if mediaMgr != nil {
+		mediaMgr.Close()
 	}
 	if mgr != nil {
 		mgr.Close()
@@ -405,7 +447,7 @@ func (a *App) MarkChatRead(chatID string) error {
 	if err := mgr.MarkChatRead(a.ctx, chatID); err != nil {
 		return err
 	}
-	go a.refreshTrayUnread()
+	a.scheduleTrayUnread()
 	return nil
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 )
@@ -95,6 +96,7 @@ func buildFTSQuery(raw string) string {
 	parts := make([]string, 0, len(fields))
 	for _, f := range fields {
 		clean := strings.ReplaceAll(f, `"`, "")
+		clean = strings.ReplaceAll(clean, "\x00", "")
 		clean = strings.TrimSpace(clean)
 		if clean == "" {
 			continue
@@ -110,10 +112,18 @@ func (s *Store) UpsertReaction(ctx context.Context, chatID, messageID, senderJID
 		return nil
 	}
 	if strings.TrimSpace(emoji) == "" {
-		_, err := s.db.ExecContext(ctx,
-			`DELETE FROM reactions WHERE chat_id = ? AND message_id = ? AND sender_jid = ?;`,
-			chatID, messageID, senderJID,
-		)
+		var err error
+		if ts > 0 {
+			_, err = s.db.ExecContext(ctx,
+				`DELETE FROM reactions WHERE chat_id = ? AND message_id = ? AND sender_jid = ? AND timestamp <= ?;`,
+				chatID, messageID, senderJID, ts,
+			)
+		} else {
+			_, err = s.db.ExecContext(ctx,
+				`DELETE FROM reactions WHERE chat_id = ? AND message_id = ? AND sender_jid = ?;`,
+				chatID, messageID, senderJID,
+			)
+		}
 		if err != nil {
 			return fmt.Errorf("delete reaction: %w", err)
 		}
@@ -124,7 +134,8 @@ INSERT INTO reactions (chat_id, message_id, sender_jid, emoji, timestamp)
 VALUES (?, ?, ?, ?, ?)
 ON CONFLICT(chat_id, message_id, sender_jid) DO UPDATE SET
 	emoji = excluded.emoji,
-	timestamp = excluded.timestamp;
+	timestamp = excluded.timestamp
+WHERE excluded.timestamp >= reactions.timestamp;
 `, chatID, messageID, senderJID, emoji, ts)
 	if err != nil {
 		return fmt.Errorf("upsert reaction: %w", err)
@@ -195,7 +206,7 @@ func (s *Store) attachReactions(ctx context.Context, chatID string, msgs []Messa
 	return rows.Err()
 }
 
-// MarkMessageDeleted marks a message as revoked/deleted (keeps placeholder bubble).
+// MarkMessageDeleted marks a message as revoked/deleted (keeps placeholder bubble) and cleans up attached media.
 func (s *Store) MarkMessageDeleted(ctx context.Context, chatID, messageID string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -203,10 +214,18 @@ func (s *Store) MarkMessageDeleted(ctx context.Context, chatID, messageID string
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var mediaPath, thumbPath string
+	_ = tx.QueryRowContext(ctx, `SELECT path, thumb_path FROM media WHERE chat_id = ? AND message_id = ?;`, chatID, messageID).Scan(&mediaPath, &thumbPath)
+
 	if _, err := tx.ExecContext(ctx, `
 UPDATE messages SET deleted = 1, body = '' WHERE chat_id = ? AND id = ?;
 `, chatID, messageID); err != nil {
 		return fmt.Errorf("mark message deleted: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+DELETE FROM media WHERE chat_id = ? AND message_id = ?;
+`, chatID, messageID); err != nil {
+		return fmt.Errorf("clear deleted message media: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 DELETE FROM reactions WHERE chat_id = ? AND message_id = ?;
@@ -219,7 +238,12 @@ WHERE id = ? AND last_message_id = ?;
 `, chatID, messageID); err != nil {
 		return fmt.Errorf("update chat deleted preview: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	removeFileBestEffort(mediaPath)
+	removeFileBestEffort(thumbPath)
+	return nil
 }
 
 // DeleteMessageForMe permanently removes a message from the local cache and refreshes chat preview.
@@ -229,6 +253,9 @@ func (s *Store) DeleteMessageForMe(ctx context.Context, chatID, messageID string
 		return fmt.Errorf("begin delete message: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	var mediaPath, thumbPath string
+	_ = tx.QueryRowContext(ctx, `SELECT path, thumb_path FROM media WHERE chat_id = ? AND message_id = ?;`, chatID, messageID).Scan(&mediaPath, &thumbPath)
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM reactions WHERE chat_id = ? AND message_id = ?;`, chatID, messageID); err != nil {
 		return fmt.Errorf("delete message reactions: %w", err)
@@ -257,7 +284,7 @@ LIMIT 1;
 `, chatID).Scan(&lastID, &lastBody, &lastType, &lastTS, &deleted)
 	if err == sql.ErrNoRows {
 		_, err = tx.ExecContext(ctx, `
-UPDATE chats SET last_message_id = '', last_message_preview = '' WHERE id = ? AND last_message_id = ?;
+UPDATE chats SET last_message_id = '', last_message_preview = '', last_message_ts = 0 WHERE id = ? AND last_message_id = ?;
 `, chatID, messageID)
 		if err != nil {
 			return fmt.Errorf("clear chat last message: %w", err)
@@ -281,7 +308,18 @@ WHERE id = ? AND last_message_id = ?;
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	removeFileBestEffort(mediaPath)
+	removeFileBestEffort(thumbPath)
+	return nil
+}
+
+func removeFileBestEffort(path string) {
+	if path != "" {
+		_ = os.Remove(path)
+	}
 }
 
 // SetChatPinned sets the pinned timestamp (0 = unpinned) for a chat.
@@ -395,7 +433,7 @@ FROM local_overrides WHERE jid = ?;
 	return &lo, nil
 }
 
-// ResolveDisplayName returns the best display name for a JID (local override -> full_name -> push_name -> chat name).
+// ResolveDisplayName returns the best display name for a JID (local override -> chat name -> full_name -> push_name).
 func (s *Store) ResolveDisplayName(ctx context.Context, jid string) (string, error) {
 	if jid == "" {
 		return "", nil
@@ -404,9 +442,9 @@ func (s *Store) ResolveDisplayName(ctx context.Context, jid string) (string, err
 	err := s.db.QueryRowContext(ctx, `
 SELECT COALESCE(
 	(SELECT NULLIF(custom_name, '') FROM local_overrides WHERE jid = ?),
+	(SELECT NULLIF(name, '') FROM chats WHERE id = ?),
 	(SELECT NULLIF(full_name, '') FROM contacts WHERE jid = ?),
 	(SELECT NULLIF(push_name, '') FROM contacts WHERE jid = ?),
-	(SELECT NULLIF(name, '') FROM chats WHERE id = ?),
 	''
 );
 `, jid, jid, jid, jid).Scan(&name)
@@ -414,4 +452,248 @@ SELECT COALESCE(
 		return "", fmt.Errorf("resolve display name: %w", err)
 	}
 	return name, nil
+}
+
+// GetLinkPreview returns a cached LinkPreview by URL, or nil if not cached.
+func (s *Store) GetLinkPreview(ctx context.Context, rawURL string) (*LinkPreview, error) {
+	if rawURL == "" {
+		return nil, nil
+	}
+	var lp LinkPreview
+	err := s.db.QueryRowContext(ctx, `
+SELECT url, domain, title, description, site_name, image_url, image_path, fetched_at
+FROM link_previews
+WHERE url = ?;
+`, rawURL).Scan(
+		&lp.URL, &lp.Domain, &lp.Title, &lp.Description,
+		&lp.SiteName, &lp.ImageURL, &lp.ImagePath, &lp.FetchedAt,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get link preview: %w", err)
+	}
+	lp.HasImage = lp.ImagePath != ""
+	return &lp, nil
+}
+
+// UpsertLinkPreview caches fetched link preview metadata.
+func (s *Store) UpsertLinkPreview(ctx context.Context, lp LinkPreview) error {
+	if lp.URL == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO link_previews (url, domain, title, description, site_name, image_url, image_path, fetched_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(url) DO UPDATE SET
+	domain = excluded.domain,
+	title = excluded.title,
+	description = excluded.description,
+	site_name = excluded.site_name,
+	image_url = excluded.image_url,
+	image_path = CASE WHEN excluded.image_path != '' THEN excluded.image_path ELSE link_previews.image_path END,
+	fetched_at = excluded.fetched_at;
+`, lp.URL, lp.Domain, lp.Title, lp.Description, lp.SiteName, lp.ImageURL, lp.ImagePath, lp.FetchedAt)
+	if err != nil {
+		return fmt.Errorf("upsert link preview: %w", err)
+	}
+	return nil
+}
+
+// UpsertMessageReceipts records per-user delivery/read/played timestamps for messages.
+func (s *Store) UpsertMessageReceipts(ctx context.Context, chatID string, messageIDs []string, userJID, status string, ts int64) error {
+	if chatID == "" || userJID == "" || len(messageIDs) == 0 || ts <= 0 {
+		return nil
+	}
+	var delivTS, readTS, playedTS int64
+	switch status {
+	case "delivered":
+		delivTS = ts
+	case "read":
+		readTS = ts
+	case "played":
+		playedTS = ts
+	default:
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin message receipts tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO message_receipts (chat_id, message_id, user_jid, delivered_at, read_at, played_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(chat_id, message_id, user_jid) DO UPDATE SET
+	delivered_at = CASE
+		WHEN message_receipts.delivered_at = 0 THEN excluded.delivered_at
+		WHEN excluded.delivered_at > 0 AND excluded.delivered_at < message_receipts.delivered_at THEN excluded.delivered_at
+		ELSE message_receipts.delivered_at
+	END,
+	read_at = CASE
+		WHEN message_receipts.read_at = 0 THEN excluded.read_at
+		WHEN excluded.read_at > 0 AND excluded.read_at < message_receipts.read_at THEN excluded.read_at
+		ELSE message_receipts.read_at
+	END,
+	played_at = CASE
+		WHEN message_receipts.played_at = 0 THEN excluded.played_at
+		WHEN excluded.played_at > 0 AND excluded.played_at < message_receipts.played_at THEN excluded.played_at
+		ELSE message_receipts.played_at
+	END;
+`)
+	if err != nil {
+		return fmt.Errorf("prepare message receipts: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, id := range messageIDs {
+		if id == "" {
+			continue
+		}
+		if _, err := stmt.ExecContext(ctx, chatID, id, userJID, delivTS, readTS, playedTS); err != nil {
+			return fmt.Errorf("exec message receipt: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
+// GetMessageInfo returns receipt timestamps and reaction details for a message.
+func (s *Store) GetMessageInfo(ctx context.Context, chatID, messageID string) (*MessageInfo, error) {
+	msg, err := s.GetMessage(ctx, chatID, messageID)
+	if err != nil {
+		return nil, err
+	}
+	if msg == nil {
+		return nil, nil
+	}
+
+	info := &MessageInfo{
+		ChatID:    msg.ChatID,
+		MessageID: msg.ID,
+		FromMe:    msg.FromMe,
+		Timestamp: msg.Timestamp,
+		Status:    msg.Status,
+		Edited:    msg.Edited,
+		Receipts:  []ReceiptDetail{},
+		Reactions: []ReactionDetail{},
+	}
+
+	rRows, err := s.db.QueryContext(ctx, `
+SELECT
+	mr.user_jid,
+	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), NULLIF(c.name, ''), mr.user_jid) AS display_name,
+	mr.delivered_at,
+	mr.read_at,
+	mr.played_at
+FROM message_receipts mr
+LEFT JOIN local_overrides lo ON lo.jid = mr.user_jid
+LEFT JOIN contacts ct ON ct.jid = mr.user_jid
+LEFT JOIN chats c ON c.id = mr.user_jid
+WHERE mr.chat_id = ? AND mr.message_id = ?
+ORDER BY mr.played_at DESC, mr.read_at DESC, mr.delivered_at DESC, mr.user_jid ASC;
+`, chatID, messageID)
+	if err != nil {
+		return nil, fmt.Errorf("query message receipts: %w", err)
+	}
+	defer func() { _ = rRows.Close() }()
+	for rRows.Next() {
+		var rd ReceiptDetail
+		if err := rRows.Scan(&rd.UserJID, &rd.DisplayName, &rd.DeliveredAt, &rd.ReadAt, &rd.PlayedAt); err != nil {
+			return nil, fmt.Errorf("scan message receipt: %w", err)
+		}
+		info.Receipts = append(info.Receipts, rd)
+	}
+	if err := rRows.Err(); err != nil {
+		return nil, err
+	}
+
+	rxRows, err := s.db.QueryContext(ctx, `
+SELECT
+	rx.sender_jid,
+	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), NULLIF(c.name, ''), rx.sender_jid) AS display_name,
+	rx.emoji,
+	rx.timestamp
+FROM reactions rx
+LEFT JOIN local_overrides lo ON lo.jid = rx.sender_jid
+LEFT JOIN contacts ct ON ct.jid = rx.sender_jid
+LEFT JOIN chats c ON c.id = rx.sender_jid
+WHERE rx.chat_id = ? AND rx.message_id = ?
+ORDER BY rx.timestamp DESC, rx.sender_jid ASC;
+`, chatID, messageID)
+	if err != nil {
+		return nil, fmt.Errorf("query message reactions info: %w", err)
+	}
+	defer func() { _ = rxRows.Close() }()
+	for rxRows.Next() {
+		var rd ReactionDetail
+		if err := rxRows.Scan(&rd.SenderJID, &rd.DisplayName, &rd.Emoji, &rd.Timestamp); err != nil {
+			return nil, fmt.Errorf("scan message reaction info: %w", err)
+		}
+		info.Reactions = append(info.Reactions, rd)
+	}
+	if err := rxRows.Err(); err != nil {
+		return nil, err
+	}
+
+	return info, nil
+}
+
+// ListChatMedia returns cached media, document, or link messages for a chat's Info drawer.
+func (s *Store) ListChatMedia(ctx context.Context, chatID, kind string, limit int) ([]Message, error) {
+	if chatID == "" {
+		return []Message{}, nil
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 60
+	}
+
+	var filter string
+	switch kind {
+	case "media":
+		filter = "m.msg_type IN ('image', 'video')"
+	case "docs":
+		filter = "m.msg_type = 'document'"
+	case "links":
+		filter = "(m.body LIKE '%http://%' OR m.body LIKE '%https://%' OR m.body LIKE '%www.%')"
+	default:
+		return []Message{}, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+SELECT
+	m.id, m.chat_id, m.sender_jid,
+	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
+	m.from_me, m.timestamp, m.msg_type, m.body,
+	m.reply_to_id, m.reply_to_sender, m.reply_to_preview,
+	'' AS reply_to_type,
+	0 AS reply_to_has_thumb,
+	'' AS reply_to_media_status,
+	m.status, m.edited, m.deleted,
+	md.mime, md.size, md.status, md.file_name, md.duration,
+	md.width, md.height, md.is_ptt, md.is_animated, md.thumb_path
+FROM messages m
+LEFT JOIN contacts ct ON ct.jid = m.sender_jid
+LEFT JOIN local_overrides lo ON lo.jid = m.sender_jid
+LEFT JOIN media md ON md.chat_id = m.chat_id AND md.message_id = m.id
+WHERE m.chat_id = ? AND m.deleted = 0 AND `+filter+`
+ORDER BY m.timestamp DESC, m.id DESC
+LIMIT ?;
+`, chatID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list chat media (%s): %w", kind, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]Message, 0, limit)
+	for rows.Next() {
+		m, err := scanMessageWithMedia(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan chat media: %w", err)
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }

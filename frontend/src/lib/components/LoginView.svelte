@@ -13,7 +13,11 @@
   <div class="qr-box">
     {#if connection.qr.event === 'code' && connection.qr.svg}
       <div class="qr-svg" aria-label="WhatsApp login QR code">
-        {@html connection.qr.svg}
+        <img
+          class="qr-img"
+          src={'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(connection.qr.svg)}
+          alt="WhatsApp login QR code"
+        />
       </div>
     {:else if connection.qr.event === 'timeout' || connection.qr.event === 'error'}
       <div class="qr-state">
@@ -108,7 +112,8 @@
     padding: 8px;
   }
 
-  .qr-svg :global(svg) {
+  .qr-svg :global(svg),
+  .qr-img {
     width: 100%;
     height: 100%;
     display: block;

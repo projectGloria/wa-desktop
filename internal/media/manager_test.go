@@ -133,3 +133,53 @@ func TestMediaDownloadServeAndLRU(t *testing.T) {
 		t.Fatalf("expected evicted file removed from disk")
 	}
 }
+
+func TestSecurityExtensionsAndContentDisposition(t *testing.T) {
+	for _, mime := range []string{"application/x-msdownload", "application/hta", "text/javascript", "text/html", "image/svg+xml"} {
+		if ext := extFromMime(mime); ext != ".bin" {
+			t.Fatalf("expected .bin for %q, got %q", mime, ext)
+		}
+	}
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmpDir, "cache.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	mgr, err := NewManager(filepath.Join(tmpDir, "media-cache"), st, 10<<20, nil)
+	if err != nil {
+		t.Fatalf("new media manager: %v", err)
+	}
+	defer mgr.Close()
+
+	fb := &fakeBackend{payload: []byte(`<svg onload="alert(1)"></svg>`)}
+	mgr.SetBackend(fb)
+
+	msg := store.Message{ID: "svg1", ChatID: "c1@s.whatsapp.net", SenderJID: "c1@s.whatsapp.net", Timestamp: 100, Type: "document"}
+	recMedia := &store.MediaRecord{
+		MessageID: "svg1", ChatID: "c1@s.whatsapp.net", Mime: "image/svg+xml",
+		DirectPath: "/v/svg1", Status: "pending",
+	}
+	if err := st.UpsertMessage(ctx, msg, recMedia, false, "[Document]"); err != nil {
+		t.Fatalf("upsert svg1: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/media/file?chat=c1@s.whatsapp.net&id=svg1&auto=1", nil)
+	mgr.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/octet-stream" {
+		t.Fatalf("expected application/octet-stream, got %q", ct)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); cd != "attachment" {
+		t.Fatalf("expected Content-Disposition attachment, got %q", cd)
+	}
+	if nosniff := rec.Header().Get("X-Content-Type-Options"); nosniff != "nosniff" {
+		t.Fatalf("expected nosniff, got %q", nosniff)
+	}
+}

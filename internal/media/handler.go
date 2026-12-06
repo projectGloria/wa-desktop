@@ -14,12 +14,40 @@ import (
 // Handler serves cached media files, thumbnails, avatars, and raw binary uploads
 // via the Wails AssetServer without base64-encoding blobs over the JS bridge.
 func (m *Manager) Handler() http.Handler {
+	return m.handler
+}
+
+func (m *Manager) buildHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/media/thumb", m.handleThumb)
 	mux.HandleFunc("/media/file", m.handleFile)
 	mux.HandleFunc("/media/avatar", m.handleAvatar)
 	mux.HandleFunc("/media/upload", m.handleUpload)
+	mux.HandleFunc("/media/link-thumb", m.handleLinkThumb)
 	return mux
+}
+
+func (m *Manager) handleLinkThumb(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	rawURL := r.URL.Query().Get("url")
+	if rawURL == "" || m.store == nil {
+		http.NotFound(w, r)
+		return
+	}
+	normURL, _, err := NormalizeLinkURL(rawURL)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	lp, err := m.store.GetLinkPreview(r.Context(), normURL)
+	if err != nil || lp == nil || lp.ImagePath == "" {
+		http.NotFound(w, r)
+		return
+	}
+	serveDiskFile(w, r, lp.ImagePath, "image/jpeg", "public, max-age=86400")
 }
 
 func (m *Manager) handleThumb(w http.ResponseWriter, r *http.Request) {
@@ -76,11 +104,30 @@ func (m *Manager) handleFile(w http.ResponseWriter, r *http.Request) {
 		_ = m.store.TouchMedia(r.Context(), chatID, msgID)
 	}
 
-	mimeType := strings.TrimSpace(strings.Split(item.Record.Mime, ";")[0])
-	if mimeType == "" {
+	mimeType := strings.ToLower(strings.TrimSpace(strings.Split(item.Record.Mime, ";")[0]))
+	if !safeInlineMimes[mimeType] {
 		mimeType = "application/octet-stream"
+		w.Header().Set("Content-Disposition", "attachment")
 	}
 	serveDiskFile(w, r, path, mimeType, "public, max-age=3600")
+}
+
+var safeInlineMimes = map[string]bool{
+	"image/jpeg":      true,
+	"image/jpg":       true,
+	"image/png":       true,
+	"image/webp":      true,
+	"image/gif":       true,
+	"video/mp4":       true,
+	"video/webm":      true,
+	"audio/ogg":       true,
+	"audio/opus":      true,
+	"audio/mpeg":      true,
+	"audio/mp4":       true,
+	"audio/aac":       true,
+	"audio/wav":       true,
+	"audio/x-wav":     true,
+	"application/pdf": true,
 }
 
 func (m *Manager) handleAvatar(w http.ResponseWriter, r *http.Request) {
@@ -211,5 +258,7 @@ func serveDiskFile(w http.ResponseWriter, r *http.Request, path, contentType, ca
 
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	http.ServeContent(w, r, filepath.Base(path), info.ModTime(), f)
 }

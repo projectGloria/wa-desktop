@@ -21,13 +21,12 @@
   let scrollTop = $state(0)
   let viewportHeight = $state(600)
   let confirmLogout = $state(false)
-  let showArchived = $state(false)
   let contextMenu = $state<{ chat: store.Chat; x: number; y: number } | null>(null)
   let customizeChat = $state<store.Chat | null>(null)
 
   let archivedCount = $derived(chatsStore.chats.filter((c) => c.archived).length)
   let filteredChats = $derived(
-    chatsStore.chats.filter((c) => (showArchived ? c.archived : !c.archived)),
+    chatsStore.chats.filter((c) => (chatsStore.showArchived ? c.archived : !c.archived)),
   )
 
   let totalHeight = $derived(filteredChats.length * ROW_HEIGHT)
@@ -146,18 +145,18 @@
     </button>
   </div>
 
-  {#if archivedCount > 0 || showArchived}
+  {#if archivedCount > 0 || chatsStore.showArchived}
     <button
       type="button"
       class="archive-bar"
       onclick={() => {
-        showArchived = !showArchived
+        chatsStore.showArchived = !chatsStore.showArchived
         if (scroller) scroller.scrollTop = 0
         scrollTop = 0
       }}
     >
-      <span>{showArchived ? '← Back to chats' : 'Archived chats'}</span>
-      {#if !showArchived}
+      <span>{chatsStore.showArchived ? '← Back to chats' : 'Archived chats'}</span>
+      {#if !chatsStore.showArchived}
         <span class="archive-count">{archivedCount}</span>
       {/if}
     </button>
@@ -186,7 +185,7 @@
   >
     {#if filteredChats.length === 0}
       <div class="empty-list">
-        {#if showArchived}
+        {#if chatsStore.showArchived}
           <p>No archived chats.</p>
         {:else if chatsStore.loadingChats || connection.status.state === 'connecting'}
           <p>Loading chats…</p>

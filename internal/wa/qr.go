@@ -61,11 +61,14 @@ func (m *Manager) RequestNewQR(ctx context.Context) error {
 		m.qrCancel()
 		m.qrCancel = nil
 	}
-	if m.client != nil {
-		m.client.Disconnect()
-		m.client = nil
-	}
+	cli := m.client
+	m.client = nil
 	m.mu.Unlock()
+
+	m.stopHistory()
+	if cli != nil {
+		cli.Disconnect()
+	}
 
 	if err := m.initClient(ctx); err != nil {
 		return err
@@ -76,7 +79,7 @@ func (m *Manager) RequestNewQR(ctx context.Context) error {
 
 func (m *Manager) startQRFlow(parentCtx context.Context) error {
 	m.mu.Lock()
-	if m.closed {
+	if m.closed || m.client == nil {
 		m.mu.Unlock()
 		return errors.New("manager is closed")
 	}

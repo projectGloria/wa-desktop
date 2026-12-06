@@ -13,6 +13,10 @@ export function DeleteMessage(arg1:string,arg2:string,arg3:boolean):Promise<void
 
 export function DownloadMedia(arg1:string,arg2:string):Promise<void>;
 
+export function FetchLinkPreview(arg1:string):Promise<store.LinkPreview>;
+
+export function ForwardMessage(arg1:string,arg2:string,arg3:Array<string>):Promise<void>;
+
 export function GetCacheStats():Promise<store.Stats>;
 
 export function GetChat(arg1:string):Promise<store.Chat>;
@@ -23,11 +27,15 @@ export function GetConnectionStatus():Promise<wa.Status>;
 
 export function GetContact(arg1:string):Promise<store.Contact>;
 
+export function GetContactInfo(arg1:string):Promise<wa.ContactInfo>;
+
 export function GetCurrentQR():Promise<wa.QREvent>;
 
 export function GetGroupInfo(arg1:string):Promise<wa.GroupInfo>;
 
 export function GetMediaCacheStats():Promise<media.CacheStats>;
+
+export function GetMessageInfo(arg1:string,arg2:string):Promise<store.MessageInfo>;
 
 export function GetMessages(arg1:string,arg2:number,arg3:string,arg4:number):Promise<Array<store.Message>>;
 
@@ -41,11 +49,15 @@ export function HideWindow():Promise<void>;
 
 export function IsWindowMaximised():Promise<boolean>;
 
+export function ListChatMedia(arg1:string,arg2:string,arg3:number):Promise<Array<store.Message>>;
+
 export function ListFavoriteStickers():Promise<Array<string>>;
 
 export function Logout():Promise<void>;
 
 export function MarkChatRead(arg1:string):Promise<void>;
+
+export function OpenExternalURL(arg1:string):Promise<void>;
 
 export function OpenMediaFile(arg1:string,arg2:string):Promise<void>;
 

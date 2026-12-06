@@ -37,7 +37,7 @@ ON CONFLICT(id) DO UPDATE SET
 	is_group = CASE WHEN excluded.is_group = 1 THEN 1 ELSE chats.is_group END,
 	unread_count = chats.unread_count + ?,
 	last_message_id = CASE WHEN excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_id ELSE chats.last_message_id END,
-	last_message_preview = CASE WHEN excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_preview ELSE chats.last_message_preview END,
+	last_message_preview = CASE WHEN excluded.last_message_ts >= chats.last_message_ts OR chats.last_message_id = excluded.last_message_id THEN excluded.last_message_preview ELSE chats.last_message_preview END,
 	last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts),
 	hidden = CASE WHEN ? = 1 THEN 0 ELSE chats.hidden END;
 `
@@ -97,13 +97,13 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
 	is_group = CASE WHEN excluded.is_group = 1 THEN 1 ELSE chats.is_group END,
-	unread_count = CASE WHEN excluded.unread_count > chats.unread_count THEN excluded.unread_count ELSE chats.unread_count END,
-	last_message_id = CASE WHEN excluded.last_message_ts >= chats.last_message_ts AND excluded.last_message_id != '' THEN excluded.last_message_id ELSE chats.last_message_id END,
-	last_message_preview = CASE WHEN excluded.last_message_ts >= chats.last_message_ts AND excluded.last_message_preview != '' THEN excluded.last_message_preview ELSE chats.last_message_preview END,
-	last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts),
-	archived = excluded.archived,
-	pinned = excluded.pinned,
-	mute_until = excluded.mute_until;
+	unread_count = CASE WHEN chats.last_message_ts = 0 AND excluded.unread_count > chats.unread_count THEN excluded.unread_count ELSE chats.unread_count END,
+	last_message_id = CASE WHEN excluded.last_message_id != '' AND excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_id ELSE chats.last_message_id END,
+	last_message_preview = CASE WHEN excluded.last_message_id != '' AND excluded.last_message_ts >= chats.last_message_ts AND excluded.last_message_preview != '' THEN excluded.last_message_preview ELSE chats.last_message_preview END,
+	last_message_ts = CASE WHEN excluded.last_message_id != '' OR chats.last_message_id = '' THEN MAX(chats.last_message_ts, excluded.last_message_ts) ELSE chats.last_message_ts END,
+	archived = CASE WHEN chats.last_message_ts = 0 THEN excluded.archived ELSE chats.archived END,
+	pinned = CASE WHEN chats.last_message_ts = 0 THEN excluded.pinned ELSE chats.pinned END,
+	mute_until = CASE WHEN chats.last_message_ts = 0 THEN excluded.mute_until ELSE chats.mute_until END;
 `)
 		if err != nil {
 			return fmt.Errorf("prepare chat batch: %w", err)
@@ -220,27 +220,46 @@ func (s *Store) MarkChatRead(ctx context.Context, chatID string) error {
 	return nil
 }
 
-// UpdateMessageStatus updates the delivery status (and optional server timestamp) of a single message.
+// UpdateMessageStatus updates the delivery status (and optional server timestamp) of a single message
+// without downgrading higher delivery ranks ('sent' < 'delivered' < 'read' < 'played').
 func (s *Store) UpdateMessageStatus(ctx context.Context, chatID, msgID, status string, serverTS int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin message status tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	if serverTS > 0 {
-		_, err := s.db.ExecContext(ctx, `
-UPDATE messages SET status = ?, timestamp = ? WHERE chat_id = ? AND id = ?;
-`, status, serverTS, chatID, msgID)
-		if err != nil {
+		if _, err := tx.ExecContext(ctx, `
+UPDATE messages
+SET status = CASE
+	WHEN (CASE status WHEN 'played' THEN 4 WHEN 'read' THEN 3 WHEN 'delivered' THEN 2 WHEN 'sent' THEN 1 ELSE 0 END)
+	   <= (CASE ? WHEN 'played' THEN 4 WHEN 'read' THEN 3 WHEN 'delivered' THEN 2 WHEN 'sent' THEN 1 ELSE 0 END)
+	THEN ? ELSE status END,
+	timestamp = ?
+WHERE chat_id = ? AND id = ?;
+`, status, status, serverTS, chatID, msgID); err != nil {
 			return fmt.Errorf("update message status and ts: %w", err)
 		}
-		_, _ = s.db.ExecContext(ctx, `
-UPDATE chats SET last_message_ts = MAX(last_message_ts, ?) WHERE id = ? AND last_message_id = ?;
-`, serverTS, chatID, msgID)
-		return nil
+		if _, err := tx.ExecContext(ctx, `
+UPDATE chats SET last_message_ts = ? WHERE id = ? AND last_message_id = ?;
+`, serverTS, chatID, msgID); err != nil {
+			return fmt.Errorf("update chat last_message_ts: %w", err)
+		}
+		return tx.Commit()
 	}
-	_, err := s.db.ExecContext(ctx, `
-UPDATE messages SET status = ? WHERE chat_id = ? AND id = ?;
-`, status, chatID, msgID)
-	if err != nil {
+
+	if _, err := tx.ExecContext(ctx, `
+UPDATE messages
+SET status = CASE
+	WHEN (CASE status WHEN 'played' THEN 4 WHEN 'read' THEN 3 WHEN 'delivered' THEN 2 WHEN 'sent' THEN 1 ELSE 0 END)
+	   <= (CASE ? WHEN 'played' THEN 4 WHEN 'read' THEN 3 WHEN 'delivered' THEN 2 WHEN 'sent' THEN 1 ELSE 0 END)
+	THEN ? ELSE status END
+WHERE chat_id = ? AND id = ?;
+`, status, status, chatID, msgID); err != nil {
 		return fmt.Errorf("update message status: %w", err)
 	}
-	return nil
+	return tx.Commit()
 }
 
 // UpdatePresence stores a contact's online status and last seen timestamp.
@@ -323,10 +342,18 @@ INSERT INTO messages (
 	status, edited, deleted
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(chat_id, id) DO UPDATE SET
-	body = CASE WHEN excluded.edited = 1 OR excluded.deleted = 1 OR messages.body = '' THEN excluded.body ELSE messages.body END,
+	body = CASE
+		WHEN messages.deleted = 1 OR excluded.deleted = 1 THEN ''
+		WHEN excluded.edited = 1 OR messages.body = '' THEN excluded.body
+		ELSE messages.body
+	END,
 	edited = MAX(messages.edited, excluded.edited),
 	deleted = MAX(messages.deleted, excluded.deleted),
-	status = CASE WHEN excluded.status != '' THEN excluded.status ELSE messages.status END;
+	status = CASE
+		WHEN excluded.status != '' AND
+			(CASE messages.status WHEN 'played' THEN 4 WHEN 'read' THEN 3 WHEN 'delivered' THEN 2 WHEN 'sent' THEN 1 ELSE 0 END)
+			<= (CASE excluded.status WHEN 'played' THEN 4 WHEN 'read' THEN 3 WHEN 'delivered' THEN 2 WHEN 'sent' THEN 1 ELSE 0 END)
+		THEN excluded.status ELSE messages.status END;
 `
 
 const mediaUpsertSQL = `
@@ -392,4 +419,48 @@ func boolToInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// HistoryReaction represents a reaction entry imported during history sync.
+type HistoryReaction struct {
+	ChatID    string
+	MessageID string
+	SenderJID string
+	Emoji     string
+	Timestamp int64
+}
+
+// UpsertReactionsBatch persists historical reactions in a single transaction, respecting timestamp order.
+func (s *Store) UpsertReactionsBatch(ctx context.Context, reactions []HistoryReaction) error {
+	if len(reactions) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin reactions batch tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO reactions (chat_id, message_id, sender_jid, emoji, timestamp)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(chat_id, message_id, sender_jid) DO UPDATE SET
+	emoji = excluded.emoji,
+	timestamp = excluded.timestamp
+WHERE excluded.timestamp >= reactions.timestamp;
+`)
+	if err != nil {
+		return fmt.Errorf("prepare reactions batch: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, r := range reactions {
+		if r.ChatID == "" || r.MessageID == "" || r.SenderJID == "" || r.Emoji == "" {
+			continue
+		}
+		if _, err := stmt.ExecContext(ctx, r.ChatID, r.MessageID, r.SenderJID, r.Emoji, r.Timestamp); err != nil {
+			return fmt.Errorf("exec reactions batch: %w", err)
+		}
+	}
+	return tx.Commit()
 }

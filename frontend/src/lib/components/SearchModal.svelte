@@ -30,6 +30,15 @@
         scopeCurrentChat = false
         void tick().then(() => inputEl?.focus())
       })
+    } else if (debounceTimer) {
+      clearTimeout(debounceTimer)
+      debounceTimer = null
+    }
+    return () => {
+      if (debounceTimer) {
+        clearTimeout(debounceTimer)
+        debounceTimer = null
+      }
     }
   })
 
@@ -84,16 +93,12 @@
 {#if open}
   <div
     class="backdrop"
-    role="dialog"
-    aria-modal="true"
-    aria-label="Search messages"
-    tabindex="-1"
+    role="presentation"
     onclick={(e) => {
       if (e.target === e.currentTarget) onClose()
     }}
-    onkeydown={handleKeydown}
   >
-    <div class="modal">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="Search messages">
       <div class="search-head">
         <input
           bind:this={inputEl}

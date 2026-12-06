@@ -9,10 +9,13 @@
     formatDateSeparator,
   } from '../utils/format'
   import Avatar from './Avatar.svelte'
+  import ContactInfoDrawer from './ContactInfoDrawer.svelte'
   import CustomizeChatModal from './CustomizeChatModal.svelte'
+  import ForwardModal from './ForwardModal.svelte'
   import GroupInfoDrawer from './GroupInfoDrawer.svelte'
   import MessageBubble from './MessageBubble.svelte'
   import MessageComposer from './MessageComposer.svelte'
+  import MessageInfoDrawer from './MessageInfoDrawer.svelte'
 
   interface Props {
     onOpenSearch: () => void
@@ -48,8 +51,20 @@
   let dragOver = $state(false)
   let lightbox = $state<{ url: string; caption: string } | null>(null)
   let groupInfoOpen = $state(false)
+  let contactInfoOpen = $state(false)
+  let messageInfoTarget = $state<store.Message | null>(null)
+  let forwardTarget = $state<store.Message | null>(null)
   let headerMenuOpen = $state(false)
   let customizeChat = $state<store.Chat | null>(null)
+
+  $effect(() => {
+    void chatsStore.activeChatId
+    untrack(() => {
+      groupInfoOpen = false
+      contactInfoOpen = false
+      messageInfoTarget = null
+    })
+  })
 
   let activeChat = $derived(chatsStore.activeChat)
   let isGroup = $derived(activeChat?.isGroup ?? false)
@@ -92,6 +107,11 @@
     if (row.kind === 'date') return 38
     const m = row.message
     let h = 36
+    if (m.deleted) {
+      h += 20
+      if (isGroup && !m.fromMe && !row.grouped) h += 18
+      return h
+    }
     if (m.type === 'image' || m.type === 'video') {
       if (m.media?.width && m.media?.height) {
         const scale = Math.min(1, 300 / m.media.width, 320 / m.media.height)
@@ -108,7 +128,11 @@
       const lines = Math.max(1, Math.ceil((m.body?.length || 12) / 48))
       h += lines * 20
     }
-    if (m.replyToId) h += 46
+    if (m.replyToId) {
+      h += 46
+      if (m.replyToPreview && /(?:https?:\/\/|www\.)/i.test(m.replyToPreview)) h += 140
+    }
+    if (m.body && /(?:https?:\/\/|www\.)/i.test(m.body)) h += 96
     if (isGroup && !m.fromMe && !row.grouped) h += 18
     if (m.reactions && m.reactions.length > 0 && !m.deleted) h += 26
     return h
@@ -224,20 +248,24 @@
     }
   }
 
-  // Measure each mounted row once (batched into a single rAF), never looping via per-row ResizeObservers.
-  function measureRow(node: HTMLElement, key: string) {
-    let currentKey = key
+  // Measure each mounted row once (batched into a single rAF), remeasuring when content signature changes.
+  function measureRow(node: HTMLElement, param: { key: string; sig: string }) {
+    let currentKey = param.key
+    let currentSig = param.sig
     rowNodes.set(currentKey, node)
     queueMicrotask(() => remeasureRow(currentKey))
 
     return {
-      update(nextKey: string) {
-        if (nextKey !== currentKey) {
+      update(next: { key: string; sig: string }) {
+        const keyChanged = next.key !== currentKey
+        const sigChanged = next.sig !== currentSig
+        if (keyChanged) {
           rowNodes.delete(currentKey)
-          currentKey = nextKey
+          currentKey = next.key
           rowNodes.set(currentKey, node)
         }
-        if (!measuredHeights.has(currentKey)) {
+        currentSig = next.sig
+        if (keyChanged || sigChanged || !measuredHeights.has(currentKey)) {
           queueMicrotask(() => remeasureRow(currentKey))
         }
       },
@@ -288,15 +316,18 @@
     fetchingOlder = true
     lastOlderFetchAt = now
     const prevTotal = layout.totalHeight
-    const prevTop = scroller.scrollTop
     try {
       const added = await chatsStore.loadOlderMessages()
       if (added > 0 && scroller) {
         await tick()
         const delta = layout.totalHeight - prevTotal
-        scroller.scrollTop = prevTop + delta
+        programmaticScroll = true
+        scroller.scrollTop = scroller.scrollTop + delta
         scrollTop = scroller.scrollTop
         lastScrollTop = scrollTop
+        requestAnimationFrame(() => {
+          programmaticScroll = false
+        })
       }
     } finally {
       fetchingOlder = false
@@ -423,6 +454,12 @@
   onclick={() => {
     if (headerMenuOpen) headerMenuOpen = false
   }}
+  onkeydown={(e) => {
+    if (lightbox && e.key === 'Escape') {
+      e.preventDefault()
+      lightbox = null
+    }
+  }}
 />
 
 <div class="conversation-shell">
@@ -450,14 +487,28 @@
           size={36}
           onPreview={(url, caption) => (lightbox = { url, caption })}
         />
-        <div class="header-meta">
+        <button
+          type="button"
+          class="header-meta-btn"
+          onclick={() => {
+            messageInfoTarget = null
+            if (activeChat.isGroup) {
+              contactInfoOpen = false
+              groupInfoOpen = !groupInfoOpen
+            } else {
+              groupInfoOpen = false
+              contactInfoOpen = !contactInfoOpen
+            }
+          }}
+          title={activeChat.isGroup ? 'Group info' : 'Contact info'}
+        >
           <div class="header-title">{title}</div>
           {#if chatsStore.activeTypingLabel}
             <div class="header-sub typing">{chatsStore.activeTypingLabel}</div>
-          {:else if subtitle}
+          {:else if activeChat.isGroup && subtitle}
             <div class="header-sub">{subtitle}</div>
           {/if}
-        </div>
+        </button>
       </div>
       <div class="header-actions">
         <button
@@ -616,10 +667,11 @@
         <div class="virtual-canvas" style:height="{layout.totalHeight}px">
           {#each visibleRows as row, i (row.key)}
             {@const idx = visibleRange.start + i}
+            {@const sig = row.kind === 'msg' ? `${row.message.edited ? 1 : 0}:${row.message.deleted ? 1 : 0}:${row.message.body?.length ?? 0}:${row.message.media?.status ?? ''}` : ''}
             <div
               class="virtual-row"
               style:transform="translateY({layout.offsets[idx]}px)"
-              use:measureRow={row.key}
+              use:measureRow={{ key: row.key, sig }}
             >
               {#if row.kind === 'date'}
                 <div class="date-sep">
@@ -635,6 +687,12 @@
                   onReply={(m) => chatsStore.setReplyTo(m)}
                   onReact={(m, emoji) => void chatsStore.reactToMessage(m, emoji)}
                   onDelete={(m, forEveryone) => void chatsStore.deleteMessage(m, forEveryone)}
+                  onForward={(m) => (forwardTarget = m)}
+                  onInfo={(m) => {
+                    groupInfoOpen = false
+                    contactInfoOpen = false
+                    messageInfoTarget = m
+                  }}
                   onOpenLightbox={(url, caption) => (lightbox = { url, caption })}
                   onMediaLoaded={() => remeasureRow(row.key)}
                 />
@@ -686,9 +744,23 @@
     onClose={() => (groupInfoOpen = false)}
     onPreviewAvatar={(url, caption) => (lightbox = { url, caption })}
   />
+{:else if contactInfoOpen && activeChat && !activeChat.isGroup}
+  <ContactInfoDrawer
+    chat={activeChat}
+    onClose={() => (contactInfoOpen = false)}
+    onOpenSearch={onOpenSearch}
+    onOpenCustomize={() => (customizeChat = activeChat)}
+    onPreviewLightbox={(url, caption) => (lightbox = { url, caption })}
+  />
+{:else if messageInfoTarget}
+  <MessageInfoDrawer
+    message={messageInfoTarget}
+    onClose={() => (messageInfoTarget = null)}
+  />
 {/if}
 </div>
 
+<ForwardModal message={forwardTarget} onClose={() => (forwardTarget = null)} />
 <CustomizeChatModal chat={customizeChat} onClose={() => (customizeChat = null)} />
 
 <style>
@@ -763,6 +835,21 @@
     flex: 1;
   }
 
+  .header-meta-btn {
+    min-width: 0;
+    flex: 1;
+    text-align: left;
+    padding: 4px 6px;
+    margin-left: -6px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background-color 100ms ease;
+  }
+
+  .header-meta-btn:hover {
+    background-color: var(--bg-hover);
+  }
+
   .header-actions {
     display: flex;
     align-items: center;
@@ -823,12 +910,6 @@
     height: 1px;
     background: var(--border-subtle);
     margin: 4px 6px;
-  }
-
-  .header-meta {
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
   }
 
   .header-title {
@@ -919,7 +1000,7 @@
 
   .drop-card {
     padding: 20px 28px;
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-md);
     border: 2px dashed var(--accent);
     background-color: var(--bg-panel);
     color: var(--text-primary);

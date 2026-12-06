@@ -19,13 +19,14 @@
 
   // Mount-only initialization: onMount never tracks reactive $state reads inside init/hydrate/reloadChats.
   onMount(() => {
-    void settingsStore.init()
+    const offSettings = settingsStore.init()
     void setWindowFocus(document.hasFocus()).catch(() => {})
     const offConn = connection.init()
     const offChats = chatsStore.init()
     return () => {
       offChats()
       offConn()
+      offSettings()
     }
   })
 
@@ -61,7 +62,8 @@
     if (quickSwitchOpen || searchOpen || settingsOpen) return
 
     const tag = (e.target as HTMLElement | null)?.tagName
-    if (tag === 'INPUT' || tag === 'TEXTAREA') return
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+    if (document.querySelector('[role="dialog"], [role="menu"]')) return
 
     if (e.key === 'ArrowDown') {
       e.preventDefault()

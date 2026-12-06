@@ -15,13 +15,24 @@ import (
 	"wa-desktop/internal/wa"
 )
 
-const eventOpenChat = "wa:open-chat"
+const (
+	eventOpenChat        = "wa:open-chat"
+	eventSettingsChanged = "wa:settings-changed"
+)
 
 func (a *App) domReady(ctx context.Context) {
+	if a.prefs != nil {
+		theme := a.prefs.Get().Theme
+		if theme == "light" || theme == "claude-light" {
+			runtime.WindowSetLightTheme(ctx)
+		} else {
+			runtime.WindowSetDarkTheme(ctx)
+		}
+	}
 	a.restoreWindowPosition()
 	a.initTray()
 	a.initNotifications()
-	go a.refreshTrayUnread()
+	a.scheduleTrayUnread()
 }
 
 func (a *App) beforeClose(ctx context.Context) (prevent bool) {
@@ -51,7 +62,9 @@ func (a *App) initTray() {
 				p.StartMinimized = !p.StartMinimized
 			}); err != nil {
 				log.Printf("desktop: update startMinimized: %v", err)
+				return
 			}
+			a.emit(eventSettingsChanged, a.GetSettings())
 		},
 		OnToggleNotifications: func() {
 			if a.prefs == nil {
@@ -61,7 +74,9 @@ func (a *App) initTray() {
 				p.NotificationsEnabled = !p.NotificationsEnabled
 			}); err != nil {
 				log.Printf("desktop: update notificationsEnabled: %v", err)
+				return
 			}
+			a.emit(eventSettingsChanged, a.GetSettings())
 		},
 		OnQuit: a.QuitApp,
 		GetMenuState: func() (bool, bool) {
@@ -77,6 +92,11 @@ func (a *App) initTray() {
 		return
 	}
 	a.mu.Lock()
+	if a.shuttingDown {
+		a.mu.Unlock()
+		tray.Close()
+		return
+	}
 	a.tray = tray
 	a.mu.Unlock()
 }
@@ -121,8 +141,9 @@ func (a *App) restoreWindowPosition() {
 }
 
 func isPosReasonable(x, y, w, h int, screens []runtime.Screen) bool {
-	// Ensure at least the top-left area of the window sits within total virtual screen bounds.
-	var totalW, maxH int
+	// Ensure at least the top-left area of the window sits within total virtual screen bounds,
+	// accounting for both horizontal and vertical multi-monitor layouts.
+	var totalW, totalH, maxW, maxH int
 	for _, s := range screens {
 		sw := s.Size.Width
 		sh := s.Size.Height
@@ -133,17 +154,24 @@ func isPosReasonable(x, y, w, h int, screens []runtime.Screen) bool {
 			sh = s.Height
 		}
 		totalW += sw
+		totalH += sh
+		if sw > maxW {
+			maxW = sw
+		}
 		if sh > maxH {
 			maxH = sh
 		}
 	}
-	if totalW <= 0 || maxH <= 0 {
+	if totalW <= 0 || totalH <= 0 {
 		return true
 	}
-	if x+w < -totalW || x > totalW {
+	if len(screens) == 1 {
+		return x+w > 60 && x < maxW-60 && y >= -20 && y < maxH-60
+	}
+	if x+w < -totalW+60 || x > totalW-60 {
 		return false
 	}
-	if y < -maxH || y > maxH-60 {
+	if y < -totalH+60 || y > totalH-60 {
 		return false
 	}
 	return true
@@ -182,14 +210,18 @@ func (a *App) SaveWindowGeometry() {
 
 // ShowWindow restores and brings the main window to the foreground.
 func (a *App) ShowWindow() {
-	if a.ctx == nil {
+	ctx := a.getCtx()
+	if ctx == nil {
 		return
 	}
-	if runtime.WindowIsMinimised(a.ctx) {
-		runtime.WindowUnminimise(a.ctx)
+	if runtime.WindowIsMinimised(ctx) {
+		runtime.WindowUnminimise(ctx)
 	}
-	runtime.WindowShow(a.ctx)
-	runtime.Show(a.ctx)
+	runtime.WindowShow(ctx)
+	runtime.Show(ctx)
+	if a.pendingMaximise.Swap(false) {
+		runtime.WindowMaximise(ctx)
+	}
 	a.windowVisible.Store(true)
 }
 
@@ -239,15 +271,38 @@ func (a *App) SetActiveChat(chatID string) {
 	a.uiMu.Unlock()
 }
 
+func (a *App) scheduleTrayUnread() {
+	if a.unreadCh == nil {
+		return
+	}
+	select {
+	case a.unreadCh <- struct{}{}:
+	default:
+	}
+}
+
+func (a *App) unreadWorker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.unreadCh:
+			a.refreshTrayUnread()
+		}
+	}
+}
+
 func (a *App) refreshTrayUnread() {
 	a.mu.Lock()
 	st := a.cache
 	tray := a.tray
+	ctx := a.ctx
+	shuttingDown := a.shuttingDown
 	a.mu.Unlock()
-	if st == nil || tray == nil || a.ctx == nil {
+	if shuttingDown || st == nil || tray == nil || ctx == nil {
 		return
 	}
-	total, err := st.TotalUnread(a.ctx)
+	total, err := st.TotalUnread(ctx)
 	if err != nil {
 		log.Printf("desktop: query total unread: %v", err)
 		return

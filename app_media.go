@@ -2,10 +2,12 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"strings"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
@@ -30,6 +32,8 @@ func (a *App) mediaHandler() http.Handler {
 			}
 			w.Header().Set("Content-Type", "image/webp")
 			w.Header().Set("Cache-Control", "private, max-age=3600")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 			_, _ = w.Write(data)
 			return
 		}
@@ -60,10 +64,15 @@ func (a *App) OpenMediaFile(chatID, messageID string) error {
 	if err != nil {
 		return err
 	}
-	path, err := mm.EnsureDownloaded(a.ctx, chatID, messageID)
+	path, err := mm.EnsureDownloaded(a.getCtx(), chatID, messageID)
 	if err != nil {
 		return err
 	}
+	ext := strings.ToLower(filepath.Ext(path))
+	if blockedExecutableExts[ext] {
+		return fmt.Errorf("opening potentially executable file type %q is blocked for safety", ext)
+	}
+	media.ApplyMOTW(path)
 	return openPathWithOS(path)
 }
 
@@ -134,15 +143,31 @@ func (a *App) mediaManager() (*media.Manager, error) {
 	return a.mediaMgr, nil
 }
 
+var blockedExecutableExts = map[string]bool{
+	".exe": true, ".msi": true, ".msp": true, ".bat": true, ".cmd": true,
+	".ps1": true, ".psm1": true, ".vbs": true, ".vbe": true, ".js": true,
+	".jse": true, ".wsf": true, ".wsh": true, ".hta": true, ".scr": true,
+	".com": true, ".pif": true, ".cpl": true, ".lnk": true, ".reg": true,
+	".jar": true, ".html": true, ".htm": true, ".xhtml": true, ".svg": true,
+	".chm": true, ".inf": true, ".scf": true, ".sh": true, ".app": true,
+	".command": true,
+}
+
 func openPathWithOS(path string) error {
+	var cmd *exec.Cmd
 	switch goruntime.GOOS {
 	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", path).Start()
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", path)
 	case "darwin":
-		return exec.Command("open", path).Start()
+		cmd = exec.Command("open", path)
 	default:
-		return exec.Command("xdg-open", path).Start()
+		cmd = exec.Command("xdg-open", path)
 	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 func (a *App) ListFavoriteStickers() ([]string, error) {

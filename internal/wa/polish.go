@@ -16,6 +16,7 @@ import (
 	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
 
 	"wa-desktop/internal/store"
 )
@@ -372,6 +373,18 @@ func (m *Manager) ResolveMentionText(ctx context.Context, text string) string {
 	})
 }
 
+// ResolveJIDName resolves a JID's best display name using local overrides, contacts, and LID->PN mappings.
+func (m *Manager) ResolveJIDName(ctx context.Context, jid string) string {
+	digits := jid
+	if at := strings.IndexByte(jid, '@'); at > 0 {
+		digits = jid[:at]
+	}
+	if name := m.resolveMentionDigits(ctx, digits); name != "" {
+		return name
+	}
+	return jid
+}
+
 func (m *Manager) resolveMentionDigits(ctx context.Context, digits string) string {
 	if digits == "" {
 		return ""
@@ -530,7 +543,13 @@ func (m *Manager) DeleteMessage(ctx context.Context, chatID, messageID string, f
 	if err != nil {
 		return fmt.Errorf("invalid chat jid: %w", err)
 	}
-	revokeMsg := cli.BuildRevoke(chatJID, types.EmptyJID, types.MessageID(messageID))
+	targetSender := types.EmptyJID
+	if target, gErr := m.cache.GetMessage(ctx, chatID, messageID); gErr == nil && target != nil && !target.FromMe && target.SenderJID != "" {
+		if parsed, pErr := types.ParseJID(target.SenderJID); pErr == nil {
+			targetSender = parsed
+		}
+	}
+	revokeMsg := cli.BuildRevoke(chatJID, targetSender, types.MessageID(messageID))
 	if _, err := cli.SendMessage(ctx, chatJID, revokeMsg); err != nil {
 		return fmt.Errorf("revoke message: %w", err)
 	}
@@ -730,7 +749,7 @@ func (m *Manager) syncChatSettingsFromStore(cli *whatsmeow.Client, fetchRemote b
 	if cli == nil || cli.Store == nil || cli.Store.ChatSettings == nil || m.cache == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(m.getSessionCtx(), 25*time.Second)
 	defer cancel()
 
 	if fetchRemote && cli.IsConnected() {
@@ -772,22 +791,36 @@ func (m *Manager) syncChatSettingsFromStore(cli *whatsmeow.Client, fetchRemote b
 				muteUntil = u
 			}
 		}
-		if err := m.cache.SetChatMuted(ctx, chatID, muteUntil); err == nil {
-			changed = true
+		existing, getErr := m.cache.GetChat(ctx, chatID)
+		if existing == nil || existing.MuteUntil != muteUntil {
+			if err := m.cache.SetChatMuted(ctx, chatID, muteUntil); err == nil {
+				changed = true
+			} else {
+				log.Printf("wa: sync chat mute (%s): %v", chatID, err)
+			}
 		}
-		if err := m.cache.SetChatArchived(ctx, chatID, cs.Archived); err == nil {
-			changed = true
+		if existing == nil || existing.Archived != cs.Archived {
+			if err := m.cache.SetChatArchived(ctx, chatID, cs.Archived); err == nil {
+				changed = true
+			} else {
+				log.Printf("wa: sync chat archive (%s): %v", chatID, err)
+			}
 		}
 		if cs.Pinned {
 			// Preserve existing pinned timestamp if already pinned so sort order stays stable.
-			existing, getErr := m.cache.GetChat(ctx, chatID)
 			if getErr != nil || existing == nil || existing.Pinned == 0 {
-				_ = m.cache.SetChatPinned(ctx, chatID, now)
+				if err := m.cache.SetChatPinned(ctx, chatID, now); err == nil {
+					changed = true
+				} else {
+					log.Printf("wa: sync chat pin (%s): %v", chatID, err)
+				}
 			}
-			changed = true
-		} else {
-			_ = m.cache.SetChatPinned(ctx, chatID, 0)
-			changed = true
+		} else if existing != nil && existing.Pinned != 0 {
+			if err := m.cache.SetChatPinned(ctx, chatID, 0); err == nil {
+				changed = true
+			} else {
+				log.Printf("wa: sync chat unpin (%s): %v", chatID, err)
+			}
 		}
 	}
 
@@ -804,12 +837,23 @@ func (m *Manager) handleReactionMessage(ctx context.Context, evt *events.Message
 	if targetID == "" {
 		return
 	}
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
 	chatID := canonicalJID(evt.Info.Chat)
+	for _, cand := range m.chatIDCandidates(ctx, cli, evt.Info.Chat) {
+		if msg, gErr := m.cache.GetMessage(ctx, cand, targetID); gErr == nil && msg != nil {
+			chatID = cand
+			break
+		}
+	}
 	senderJID := canonicalJID(evt.Info.Sender)
 	if evt.Info.IsFromMe {
 		if self := m.SelfJID(); self != "" {
 			senderJID = self
 		}
+	} else if !evt.Info.SenderAlt.IsEmpty() && evt.Info.SenderAlt.Server == types.DefaultUserServer {
+		senderJID = canonicalJID(evt.Info.SenderAlt)
 	}
 	emoji := rxn.GetText()
 	ts := evt.Info.Timestamp.Unix()
@@ -838,13 +882,17 @@ func (m *Manager) handleRevokeMessage(ctx context.Context, evt *events.Message, 
 	if targetID == "" {
 		return
 	}
-	chatID := canonicalJID(evt.Info.Chat)
-	if err := m.cache.MarkMessageDeleted(ctx, chatID, targetID); err != nil {
-		log.Printf("wa: mark incoming revoke failed: %v", err)
-		return
-	}
-	if m.cb.OnMessage != nil {
-		m.cb.OnMessage(MessageEvent{ChatID: chatID, MessageID: targetID})
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	for _, chatID := range m.chatIDCandidates(ctx, cli, evt.Info.Chat) {
+		if err := m.cache.MarkMessageDeleted(ctx, chatID, targetID); err != nil {
+			log.Printf("wa: mark incoming revoke failed (chat=%s): %v", chatID, err)
+			continue
+		}
+		if m.cb.OnMessage != nil {
+			m.cb.OnMessage(MessageEvent{ChatID: chatID, MessageID: targetID})
+		}
 	}
 }
 
@@ -895,4 +943,221 @@ func (m *Manager) handlePinEvent(evt *events.Pin) {
 	cli := m.client
 	m.mu.Unlock()
 	m.applyChatPinCache(context.Background(), cli, evt.JID, pinTS, !evt.FromFullSync)
+}
+
+// ForwardMessage forwards a cached text or media message to one or more target chats.
+func (m *Manager) ForwardMessage(ctx context.Context, fromChatID, messageID string, toChatIDs []string) error {
+	if m.cache == nil {
+		return errors.New("cache unavailable")
+	}
+	if len(toChatIDs) == 0 {
+		return errors.New("no target chats selected")
+	}
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || !cli.IsConnected() || cli.Store == nil || cli.Store.ID == nil {
+		return errors.New("not connected to WhatsApp")
+	}
+
+	src, err := m.cache.GetMessage(ctx, fromChatID, messageID)
+	if err != nil {
+		return err
+	}
+	if src == nil || src.Deleted {
+		return errors.New("message not found or deleted")
+	}
+
+	fwdCtx := &waE2E.ContextInfo{
+		IsForwarded:     proto.Bool(true),
+		ForwardingScore: proto.Uint32(1),
+	}
+
+	if src.Type == "text" || src.Media == nil {
+		text := strings.TrimSpace(src.Body)
+		if text == "" {
+			return errors.New("cannot forward empty message")
+		}
+		selfJID := canonicalJID(*cli.Store.ID)
+		for _, targetID := range toChatIDs {
+			toJID, pErr := types.ParseJID(targetID)
+			if pErr != nil {
+				return fmt.Errorf("invalid target chat %q: %w", targetID, pErr)
+			}
+			msgID := string(cli.GenerateMessageID())
+			now := time.Now().Unix()
+			canonChat := canonicalJID(toJID)
+			localMsg := store.Message{
+				ID:        msgID,
+				ChatID:    canonChat,
+				SenderJID: selfJID,
+				FromMe:    true,
+				Timestamp: now,
+				Type:      "text",
+				Body:      text,
+				Status:    "pending",
+			}
+			if err := m.cache.UpsertMessage(ctx, localMsg, nil, toJID.Server == types.GroupServer, truncatePreview(text)); err != nil {
+				log.Printf("wa: persist forwarded message failed: %v", err)
+			}
+			if m.cb.OnMessage != nil {
+				m.cb.OnMessage(MessageEvent{ChatID: canonChat, MessageID: msgID})
+			}
+
+			waMsg := m.buildOutgoingTextMessage(ctx, text, fwdCtx)
+			resp, sErr := cli.SendMessage(ctx, toJID, waMsg, whatsmeow.SendRequestExtra{ID: types.MessageID(msgID)})
+			updCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if sErr != nil {
+				_ = m.cache.UpdateMessageStatus(updCtx, canonChat, msgID, "failed", 0)
+				cancel()
+				if m.cb.OnReceipt != nil {
+					m.cb.OnReceipt(ReceiptEvent{ChatID: canonChat, MessageIDs: []string{msgID}, Status: "failed"})
+				}
+				return fmt.Errorf("forward message: %w", sErr)
+			}
+			_ = m.cache.UpdateMessageStatus(updCtx, canonChat, msgID, "sent", resp.Timestamp.Unix())
+			cancel()
+			if m.cb.OnReceipt != nil {
+				m.cb.OnReceipt(ReceiptEvent{ChatID: canonChat, MessageIDs: []string{msgID}, Status: "sent"})
+			}
+		}
+		return nil
+	}
+
+	if m.cb.EnsureDownloaded == nil {
+		return errors.New("media downloader unavailable")
+	}
+	localPath, err := m.cb.EnsureDownloaded(ctx, fromChatID, messageID)
+	if err != nil {
+		return fmt.Errorf("download media to forward: %w", err)
+	}
+	origName := src.Media.FileName
+	caption := src.Body
+	if src.Type == "document" && caption == origName {
+		caption = ""
+	}
+	kind := ""
+	switch {
+	case src.Type == "sticker":
+		kind = "sticker"
+	case src.Type == "audio" && src.Media.IsPTT:
+		kind = "voice"
+	}
+	for _, targetID := range toChatIDs {
+		if _, err := m.sendFileWithContext(ctx, targetID, localPath, origName, caption, "", kind, fwdCtx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ContactInfo holds rich profile details for the Contact Info drawer.
+type ContactInfo struct {
+	JID             string       `json:"jid"`
+	DisplayName     string       `json:"displayName"`
+	CustomName      string       `json:"customName,omitempty"`
+	PushName        string       `json:"pushName,omitempty"`
+	Phone           string       `json:"phone,omitempty"`
+	About           string       `json:"about,omitempty"`
+	VerifiedName    string       `json:"verifiedName,omitempty"`
+	HasCustomAvatar bool         `json:"hasCustomAvatar,omitempty"`
+	IsMuted         bool         `json:"isMuted,omitempty"`
+	MuteUntil       int64        `json:"muteUntil,omitempty"`
+	Pinned          int64        `json:"pinned,omitempty"`
+	Archived        bool         `json:"archived,omitempty"`
+	CommonGroups    []store.Chat `json:"commonGroups"`
+}
+
+// GetContactInfo returns profile, About bio, chat state, and common groups for a 1:1 chat.
+func (m *Manager) GetContactInfo(ctx context.Context, chatID string) (*ContactInfo, error) {
+	if m.cache == nil {
+		return nil, errors.New("cache unavailable")
+	}
+	ch, err := m.cache.GetChat(ctx, chatID)
+	if err != nil {
+		return nil, err
+	}
+	ct, _ := m.cache.GetContact(ctx, chatID)
+
+	info := &ContactInfo{
+		JID:          chatID,
+		DisplayName:  chatID,
+		Phone:        m.ResolvePhoneNumber(ctx, chatID),
+		CommonGroups: []store.Chat{},
+	}
+	if ch != nil {
+		info.DisplayName = ch.Name
+		info.CustomName = ch.CustomName
+		info.HasCustomAvatar = ch.HasCustomAvatar
+		info.MuteUntil = ch.MuteUntil
+		info.IsMuted = ch.MuteUntil == -1 || ch.MuteUntil > time.Now().Unix()
+		info.Pinned = ch.Pinned
+		info.Archived = ch.Archived
+	}
+	if ct != nil {
+		info.PushName = ct.PushName
+	}
+
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || !cli.IsConnected() {
+		return info, nil
+	}
+
+	parsed, pErr := types.ParseJID(chatID)
+	if pErr != nil {
+		return info, nil
+	}
+	candidates := m.chatIDCandidates(ctx, cli, parsed)
+	candSet := make(map[string]bool, len(candidates))
+	for _, c := range candidates {
+		candSet[c] = true
+	}
+
+	uCtx, uCancel := context.WithTimeout(ctx, 6*time.Second)
+	if users, uErr := cli.GetUserInfo(uCtx, []types.JID{parsed}); uErr == nil {
+		if ui, ok := users[parsed]; ok {
+			info.About = strings.TrimSpace(ui.Status)
+			if ui.VerifiedName != nil && ui.VerifiedName.Details != nil {
+				info.VerifiedName = ui.VerifiedName.Details.GetVerifiedName()
+			}
+		}
+	}
+	uCancel()
+
+	gCtx, gCancel := context.WithTimeout(ctx, 6*time.Second)
+	if groups, gErr := cli.GetJoinedGroups(gCtx); gErr == nil {
+		for _, g := range groups {
+			if g == nil {
+				continue
+			}
+			matched := false
+			for _, p := range g.Participants {
+				if candSet[canonicalJID(p.JID)] || candSet[canonicalJID(p.PhoneNumber)] || candSet[canonicalJID(p.LID)] {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				gid := canonicalJID(g.JID)
+				name := g.Name
+				if gChat, gcErr := m.cache.GetChat(ctx, gid); gcErr == nil && gChat != nil {
+					if gChat.Name != "" {
+						name = gChat.Name
+					}
+					info.CommonGroups = append(info.CommonGroups, *gChat)
+				} else {
+					info.CommonGroups = append(info.CommonGroups, store.Chat{
+						ID:      gid,
+						Name:    name,
+						IsGroup: true,
+					})
+				}
+			}
+		}
+	}
+	gCancel()
+
+	return info, nil
 }

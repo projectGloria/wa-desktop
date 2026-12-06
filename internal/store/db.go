@@ -10,7 +10,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 5
+const currentSchemaVersion = 7
 
 // Store owns the local SQLite message cache database.
 type Store struct {
@@ -23,23 +23,17 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("create cache dir: %w", err)
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	dsn := dbPath + "?_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=journal_mode(WAL)"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open cache db: %w", err)
 	}
-	db.SetMaxOpenConns(1)
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
 
-	pragmas := []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA foreign_keys=ON;",
-		"PRAGMA busy_timeout=5000;",
-	}
-	for _, p := range pragmas {
-		if _, err := db.ExecContext(ctx, p); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("apply cache pragma %q: %w", p, err)
-		}
+	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL;"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("apply cache pragma journal_mode=WAL: %w", err)
 	}
 
 	s := &Store{db: db}
@@ -91,6 +85,16 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+	if version < 6 {
+		if _, err := tx.ExecContext(ctx, schemaV6); err != nil {
+			return fmt.Errorf("apply schema v6: %w", err)
+		}
+	}
+	if version < 7 {
+		if _, err := tx.ExecContext(ctx, schemaV7); err != nil {
+			return fmt.Errorf("apply schema v7: %w", err)
+		}
+	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d;", currentSchemaVersion)); err != nil {
 		return fmt.Errorf("set schema version: %w", err)
 	}
@@ -108,7 +112,7 @@ func (s *Store) Clear(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	for _, tbl := range []string{"favorite_stickers", "reactions", "media", "messages", "chats", "contacts", "local_overrides"} {
+	for _, tbl := range []string{"favorite_stickers", "reactions", "message_receipts", "link_previews", "media", "messages", "chats", "contacts", "local_overrides"} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
 			return fmt.Errorf("clear %s: %w", tbl, err)
 		}
@@ -246,6 +250,37 @@ CREATE TABLE IF NOT EXISTS local_overrides (
 	avatar_path TEXT NOT NULL DEFAULT '',
 	updated_at  INTEGER NOT NULL DEFAULT 0
 );
+`
+
+const schemaV6 = `
+CREATE INDEX IF NOT EXISTS idx_media_sha256
+	ON media (file_sha256) WHERE status = 'ready' AND path <> '';
+`
+
+const schemaV7 = `
+CREATE TABLE IF NOT EXISTS link_previews (
+	url         TEXT PRIMARY KEY,
+	domain      TEXT NOT NULL DEFAULT '',
+	title       TEXT NOT NULL DEFAULT '',
+	description TEXT NOT NULL DEFAULT '',
+	site_name   TEXT NOT NULL DEFAULT '',
+	image_url   TEXT NOT NULL DEFAULT '',
+	image_path  TEXT NOT NULL DEFAULT '',
+	fetched_at  INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS message_receipts (
+	chat_id      TEXT NOT NULL,
+	message_id   TEXT NOT NULL,
+	user_jid     TEXT NOT NULL,
+	delivered_at INTEGER NOT NULL DEFAULT 0,
+	read_at      INTEGER NOT NULL DEFAULT 0,
+	played_at    INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (chat_id, message_id, user_jid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_receipts_msg
+	ON message_receipts (chat_id, message_id);
 `
 
 func (s *Store) SetFavoriteSticker(ctx context.Context, id string, data []byte) error {

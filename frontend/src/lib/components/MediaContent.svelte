@@ -12,7 +12,8 @@
   let { message, onOpenLightbox, onMediaLoaded }: Props = $props()
 
   let media = $derived(message.media)
-  let status = $derived(media?.status ?? 'pending')
+  let localFailed = $state(false)
+  let status = $derived(localFailed ? 'error' : (media?.status ?? 'pending'))
   let errMsg = $derived(chatsStore.mediaErrors[`${message.chatId}:${message.id}`] ?? '')
   let loopingAnimation = $derived(message.type === 'video' && media?.isAnimated === true)
   let fileUrl = $derived(mediaFileUrl(message.chatId, message.id, message.type === 'sticker' || loopingAnimation))
@@ -60,7 +61,14 @@
         alt="Sticker"
         loading="lazy"
         decoding="async"
-        onload={() => onMediaLoaded?.()}
+        onload={() => {
+          localFailed = false
+          onMediaLoaded?.()
+        }}
+        onerror={() => {
+          localFailed = true
+          onMediaLoaded?.()
+        }}
       />
     {/if}
   </div>
@@ -122,7 +130,15 @@
       <button type="button" class="action-pill" onclick={triggerDownload}>Retry animation</button>
     {:else}
       <video class="sticker-img" src={fileUrl} autoplay muted loop playsinline
-        aria-label="Animated GIF" onloadedmetadata={() => onMediaLoaded?.()}>
+        aria-label="Animated GIF"
+        onloadedmetadata={() => {
+          localFailed = false
+          onMediaLoaded?.()
+        }}
+        onerror={() => {
+          localFailed = true
+          onMediaLoaded?.()
+        }}>
         <track kind="captions" />
       </video>
     {/if}

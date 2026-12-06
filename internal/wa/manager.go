@@ -62,9 +62,11 @@ type Callbacks struct {
 	OnSync         func(SyncEvent)
 	OnReaction     func(ReactionEvent)
 	OnChatUpdate   func(ChatUpdateEvent)
-	SaveThumbnail  func(chatID, msgID string, jpegBytes []byte) (string, error)
-	StoreLocalFile func(chatID, msgID, srcPath, mimeType string) (string, int64, error)
-	OnClearMedia   func()
+	SaveThumbnail    func(chatID, msgID string, jpegBytes []byte) (string, error)
+	StoreLocalFile   func(chatID, msgID, srcPath, mimeType string) (string, int64, error)
+	EnsureDownloaded func(ctx context.Context, chatID, msgID string) (string, error)
+	FetchLinkPreview func(ctx context.Context, rawURL string) (*store.LinkPreview, []byte)
+	OnClearMedia     func()
 }
 
 // Manager owns the whatsmeow client and its SQLite session store.
@@ -73,6 +75,7 @@ type Manager struct {
 	favoriteWaiters   map[string]chan *waE2E.StickerMessage
 	favoriteSyncMu    sync.Mutex
 	favoritesSynced   *whatsmeow.Client
+	contactSyncMu     sync.Mutex
 	mu                sync.Mutex
 	statusMu          sync.Mutex
 	offlineComplete   bool
@@ -80,6 +83,8 @@ type Manager struct {
 	historyTail       chan struct{}
 	historyCtx        context.Context
 	cancelHistory     context.CancelFunc
+	sessionCtx        context.Context
+	sessionCancel     context.CancelFunc
 	container         *sqlstore.Container
 	client            *whatsmeow.Client
 	cache             *store.Store
@@ -99,22 +104,16 @@ func NewManager(ctx context.Context, dbPath string, cache *store.Store, cb Callb
 
 	waStore.SetOSInfo("wa-desktop", [3]uint32{0, 1, 0})
 
-	db, err := sql.Open("sqlite", dbPath)
+	dsn := dbPath + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=journal_mode(WAL)"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open session db: %w", err)
 	}
 	db.SetMaxOpenConns(1)
 
-	pragmas := []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA foreign_keys=ON;",
-		"PRAGMA busy_timeout=5000;",
-	}
-	for _, p := range pragmas {
-		if _, err := db.ExecContext(ctx, p); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("apply sqlite pragma %q: %w", p, err)
-		}
+	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL;"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("apply sqlite pragma journal_mode=WAL: %w", err)
 	}
 
 	dbLog := waLog.Stdout("WA-DB", "WARN", false)
@@ -124,12 +123,15 @@ func NewManager(ctx context.Context, dbPath string, cache *store.Store, cb Callb
 		return nil, fmt.Errorf("upgrade session store: %w", err)
 	}
 
+	sCtx, sCancel := context.WithCancel(context.Background())
 	return &Manager{
-		container: container,
-		cache:     cache,
-		cb:        cb,
-		status:    Status{State: StateConnecting},
-		lastQR:    QREvent{Event: "idle"},
+		container:     container,
+		cache:         cache,
+		cb:            cb,
+		sessionCtx:    sCtx,
+		sessionCancel: sCancel,
+		status:        Status{State: StateConnecting},
+		lastQR:        QREvent{Event: "idle"},
 	}, nil
 }
 
@@ -148,6 +150,10 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 
 	m.mu.Lock()
+	if m.closed || m.client == nil || m.client.Store == nil {
+		m.mu.Unlock()
+		return errors.New("manager is closed")
+	}
 	hasSession := m.client.Store.ID != nil
 	cli := m.client
 	m.mu.Unlock()
@@ -177,7 +183,15 @@ func (m *Manager) Start(ctx context.Context) error {
 }
 
 func (m *Manager) initClient(ctx context.Context) error {
-	device, err := m.container.GetFirstDevice(ctx)
+	m.mu.Lock()
+	if m.closed || m.container == nil {
+		m.mu.Unlock()
+		return errors.New("manager is closed")
+	}
+	container := m.container
+	m.mu.Unlock()
+
+	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		return fmt.Errorf("load device store: %w", err)
 	}
@@ -190,6 +204,13 @@ func (m *Manager) initClient(ctx context.Context) error {
 	cli.AddEventHandler(m.handleEvent)
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return errors.New("manager is closed")
+	}
+	if m.cancelHistory != nil {
+		m.cancelHistory()
+	}
 	m.historyCtx, m.cancelHistory = context.WithCancel(ctx)
 	m.client = cli
 	m.mu.Unlock()
@@ -242,14 +263,23 @@ func (m *Manager) handleEvent(evt any) {
 		})
 
 	case *events.LoggedOut:
-		m.stopHistory()
 		log.Printf("wa: logged out externally (onConnect=%v reason=%v)", e.OnConnect, e.Reason)
 		m.mu.Lock()
+		if m.qrCancel != nil {
+			m.qrCancel()
+			m.qrCancel = nil
+		}
 		cli := m.client
+		m.client = nil
 		m.mu.Unlock()
-		if cli != nil && cli.Store != nil {
-			if err := cli.Store.Delete(context.Background()); err != nil {
-				log.Printf("wa: failed to delete local device store after external logout: %v", err)
+		m.resetSessionCtx()
+		m.stopHistory()
+		if cli != nil {
+			cli.Disconnect()
+			if cli.Store != nil {
+				if err := cli.Store.Delete(context.Background()); err != nil {
+					log.Printf("wa: failed to delete local device store after external logout: %v", err)
+				}
 			}
 		}
 		if m.cache != nil {
@@ -325,6 +355,15 @@ func (m *Manager) handleEvent(evt any) {
 	case *events.Pin:
 		m.handlePinEvent(e)
 
+	case *events.MarkChatAsRead:
+		m.handleMarkChatAsRead(e)
+
+	case *events.GroupInfo:
+		m.handleGroupInfoEvent(e)
+
+	case *events.JoinedGroup:
+		m.handleJoinedGroupEvent(e)
+
 	case *events.AppStateSyncComplete:
 		m.mu.Lock()
 		cli := m.client
@@ -369,6 +408,7 @@ func (m *Manager) Logout(ctx context.Context) error {
 	m.client = nil
 	m.mu.Unlock()
 
+	m.resetSessionCtx()
 	m.stopHistory()
 	if cli != nil {
 		if err := cli.Logout(ctx); err != nil {
@@ -427,6 +467,9 @@ func (m *Manager) Close() {
 	m.client = nil
 	container := m.container
 	m.container = nil
+	if m.sessionCancel != nil {
+		m.sessionCancel()
+	}
 	m.mu.Unlock()
 
 	m.stopHistory()
@@ -485,4 +528,23 @@ func (m *Manager) setQR(q QREvent) {
 	if cb != nil {
 		cb(q)
 	}
+}
+
+func (m *Manager) getSessionCtx() context.Context {
+	m.mu.Lock()
+	ctx := m.sessionCtx
+	m.mu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func (m *Manager) resetSessionCtx() {
+	m.mu.Lock()
+	if m.sessionCancel != nil {
+		m.sessionCancel()
+	}
+	m.sessionCtx, m.sessionCancel = context.WithCancel(context.Background())
+	m.mu.Unlock()
 }

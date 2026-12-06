@@ -39,22 +39,21 @@
 {#if open}
   <div
     class="backdrop"
-    role="dialog"
-    aria-modal="true"
-    aria-label="Settings"
-    tabindex="-1"
+    role="presentation"
     onclick={(e) => {
       if (e.target === e.currentTarget) onClose()
     }}
-    onkeydown={handleKeydown}
   >
-    <div class="modal">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="Settings">
       <div class="modal-head">
         <h2>Settings</h2>
         <button type="button" class="close-btn" aria-label="Close settings" onclick={onClose}>✕</button>
       </div>
 
       <div class="modal-body">
+        {#if settingsStore.error}
+          <p class="setting-error" role="alert">{settingsStore.error}</p>
+        {/if}
         <div class="setting-row theme-row">
           <div class="setting-info">
             <div class="setting-title">Theme</div>
