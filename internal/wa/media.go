@@ -161,6 +161,15 @@ func (m *Manager) sendFile(ctx context.Context, chatID, filePath, origName, capt
 }
 
 func (m *Manager) sendFileWithContext(ctx context.Context, chatID, filePath, origName, caption, replyToID, kind string, extraCtx *waE2E.ContextInfo) (store.Message, error) {
+	return m.sendMedia(ctx, chatID, filePath, origName, caption, replyToID, kind, extraCtx, nil)
+}
+
+// SendPreparedMedia sends the previously uploaded bytes after the user confirms.
+func (m *Manager) SendPreparedMedia(ctx context.Context, chatID, path, name, caption, reply string, prepared PreparedMedia) (store.Message, error) {
+	return m.sendMedia(ctx, chatID, path, name, caption, reply, "", nil, &prepared)
+}
+
+func (m *Manager) sendMedia(ctx context.Context, chatID, filePath, origName, caption, replyToID, kind string, extraCtx *waE2E.ContextInfo, prepared *PreparedMedia) (store.Message, error) {
 	m.mu.Lock()
 	cli := m.client
 	m.mu.Unlock()
@@ -211,7 +220,12 @@ func (m *Manager) sendFileWithContext(ctx context.Context, chatID, filePath, ori
 	}
 	caption = strings.TrimSpace(caption)
 
-	msgID := string(cli.GenerateMessageID())
+	var msgID string
+	if prepared != nil {
+		msgID = prepared.MessageID
+	} else {
+		msgID = string(cli.GenerateMessageID())
+	}
 	now := time.Now().Unix()
 	selfJID := canonicalJID(*cli.Store.ID)
 	canonChat := canonicalJID(toJID)
@@ -242,9 +256,14 @@ func (m *Manager) sendFileWithContext(ctx context.Context, chatID, filePath, ori
 		ctxInfo.IsForwarded = extraCtx.IsForwarded
 		ctxInfo.ForwardingScore = extraCtx.ForwardingScore
 	}
-	upResp, err := cli.Upload(ctx, data, waMediaType)
-	if err != nil {
-		return store.Message{}, fmt.Errorf("upload media: %w", err)
+	var upResp whatsmeow.UploadResponse
+	if prepared != nil {
+		upResp = prepared.Upload
+	} else {
+		upResp, err = cli.Upload(ctx, data, waMediaType)
+		if err != nil {
+			return store.Message{}, fmt.Errorf("upload media: %w", err)
+		}
 	}
 
 	waMsg, preview := buildOutgoingMediaMessage(msgType, mimeType, origName, caption, upResp, ctxInfo)

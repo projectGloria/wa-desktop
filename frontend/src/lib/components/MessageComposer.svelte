@@ -1,99 +1,22 @@
 <script lang="ts">
-  import Recorder from 'opus-recorder'
-  import encoderPath from 'opus-recorder/dist/encoderWorker.min.js?url'
-  import { onDestroy, tick } from 'svelte'
-  import { listFavoriteStickers, sendTyping, uploadMediaFile } from '../api/wa'
+  import VoiceRecorder from './VoiceRecorder.svelte'
+  import { tick } from 'svelte'
+  import { listFavoriteStickers, sendTyping } from '../api/wa'
   import { chatsStore } from '../stores/chats.svelte'
   import { connection } from '../stores/connection.svelte'
   import { replyAuthorFallback, senderColor } from '../utils/format'
+  import AttachmentProgress from './AttachmentProgress.svelte'
   import LinkPreviewCard from './LinkPreviewCard.svelte'
 
   let failedPreviews = $state<Record<string, boolean>>({})
   let previewAttempts = $state<Record<string, number>>({})
-  let voiceState = $state<'idle' | 'starting' | 'recording' | 'finishing' | 'ready'>('idle')
-  let recorder: Recorder | null = null
-  let voiceFile: File | null = null
-  let recordingChat: string | null = null
-  let voiceSeconds = $state(0)
-  let voiceTimer: ReturnType<typeof setInterval> | undefined
-  let finishTimer: ReturnType<typeof setTimeout> | undefined
+  let { voiceOpen = $bindable(false) }: { voiceOpen?: boolean } = $props()
+  let microphoneButton = $state<HTMLButtonElement>()
 
-  function discardVoice() {
-    const previous = recorder
-    const opening = voiceState === 'starting'
-    recorder = null
-    clearInterval(voiceTimer)
-    clearTimeout(finishTimer)
-    voiceFile = null
-    recordingChat = null
-    voiceState = 'idle'
-    if (!opening) previous?.close()
-  }
-
-  onDestroy(discardVoice)
-
-  async function startVoice() {
-    if (voiceState !== 'idle') return
-    recordingChat = chatsStore.activeChatId
-    voiceState = 'starting'
-    voiceSeconds = 0
-    chatsStore.sendError = null
-    let current: Recorder | null = null
-    try {
-      current = new Recorder({ encoderPath, encoderApplication: 2048, encoderBitRate: 24000 })
-      recorder = current
-      current.ondataavailable = bytes => {
-        if (!current || current !== recorder) return
-        clearTimeout(finishTimer)
-        voiceFile = new File([bytes], 'voice.ogg', { type: 'audio/ogg' })
-        voiceState = 'ready'
-        recorder = null
-        current.close()
-        void sendVoice()
-      }
-      await current.start()
-      if (current !== recorder) { current.close(); return }
-      voiceState = 'recording'
-      const started = Date.now()
-      voiceTimer = setInterval(() => voiceSeconds = Math.floor((Date.now() - started) / 1000), 250)
-    } catch (err) {
-      current?.close()
-      if (current !== recorder) return
-      chatsStore.sendError = 'Could not start microphone: ' + String(err)
-      discardVoice()
-    }
-  }
-
-  async function sendVoice() {
-    if (voiceState === 'recording') {
-      voiceState = 'finishing'
-      clearInterval(voiceTimer)
-      clearTimeout(finishTimer)
-      finishTimer = setTimeout(() => {
-        if (voiceState === 'finishing') {
-          chatsStore.sendError = 'Voice recording produced no audio data.'
-          discardVoice()
-        }
-      }, 2000)
-      recorder?.stop()
-      return
-    }
-    const chatId = recordingChat
-    if (!voiceFile || !chatId || chatId !== chatsStore.activeChatId || submitting) return
-    const reply = chatsStore.replyTo
-    submitting = true
-    chatsStore.sendError = null
-    try {
-      await uploadMediaFile(chatId, voiceFile, '', reply?.id ?? '', 'voice')
-      if (chatId === chatsStore.activeChatId && chatsStore.replyTo === reply) chatsStore.setReplyTo(null)
-      discardVoice()
-    } catch (err) {
-      if (chatId === chatsStore.activeChatId) chatsStore.sendError = String(err)
-    } finally {
-      submitting = false
-      await tick()
-      if (chatId === chatsStore.activeChatId) textareaEl?.focus()
-    }
+  async function closeVoice() {
+    voiceOpen = false
+    await tick()
+    microphoneButton?.focus()
   }
 
   let favorites = $state<Promise<string[]> | null>(null)
@@ -112,11 +35,10 @@
   let prevChatId: string | null = null
   const drafts = new Map<string, string>()
 
-  let submitting = $state(false)
   let online = $derived(connection.status.state === 'online')
   let hasAttachment = $derived(chatsStore.pendingAttachment !== null)
   let canSend = $derived(
-    online && !submitting &&
+    online &&
       !chatsStore.uploadingMedia &&
       chatsStore.activeChatId !== null &&
       (text.trim().length > 0 || hasAttachment),
@@ -172,7 +94,7 @@
   }
 
   async function submit(): Promise<void> {
-    if (!canSend || voiceState !== 'idle') return
+    if (!canSend || voiceOpen) return
     const payload = text
     const chatId = chatsStore.activeChatId
     const hasFile = chatsStore.pendingAttachment !== null
@@ -193,21 +115,13 @@
       return
     }
 
-    submitting = true
-    stopTyping(chatId)
-    try {
-      const sent = await chatsStore.sendPendingAttachment(payload)
-      if (sent && chatsStore.activeChatId === chatId && text === payload) {
-        text = ''
-        if (chatId) drafts.delete(chatId)
-        queueMicrotask(resizeTextarea)
-      }
-    } finally {
-      submitting = false
+    if (chatsStore.sendPendingAttachment(payload)) {
+      stopTyping(chatId)
+      text = ''
+      if (chatId) drafts.delete(chatId)
       await tick()
-      if (chatsStore.activeChatId === chatId && document.activeElement === document.body) {
-        textareaEl?.focus()
-      }
+      resizeTextarea()
+      textareaEl?.focus()
     }
   }
 
@@ -245,18 +159,22 @@
     }
   }
 
-  // Create and revoke object URL for staged pasted image attachment
+  let picker: HTMLInputElement
+  let pickerChat: string | null
+  let previewFailed = $state(false)
+
+  function openPreview(node: HTMLDialogElement) {
+    node.showModal()
+    return { destroy() { node.close() } }
+  }
+
   $effect(() => {
-    const att = chatsStore.pendingAttachment
-    if (!att || att.kind !== 'file' || !att.file.type.startsWith('image/')) {
-      previewUrl = null
-      return
-    }
-    const url = URL.createObjectURL(att.file)
+    const file = chatsStore.pendingAttachment
+    previewFailed = false
+    if (!file) { previewUrl = null; return }
+    const url = URL.createObjectURL(file)
     previewUrl = url
-    return () => {
-      URL.revokeObjectURL(url)
-    }
+    return () => URL.revokeObjectURL(url)
   })
 
   // Reset typing/voice/favorites and save/restore draft text on chat switch
@@ -270,7 +188,7 @@
       }
       text = current ? (drafts.get(current) ?? '') : ''
       favorites = null
-      discardVoice()
+      voiceOpen = false
       stopTyping(prevChatId)
       queueMicrotask(resizeTextarea)
     }
@@ -342,30 +260,38 @@
     </div>
   {/if}
 
+  <input hidden type="file" bind:this={picker} onchange={() => {
+    const file = picker.files?.[0]
+    if (file && pickerChat === chatsStore.activeChatId) chatsStore.setPendingFile(file)
+    picker.value = ''
+  }} />
+
   {#if chatsStore.pendingAttachment}
-    {@const att = chatsStore.pendingAttachment}
-    <div class="attach-bar">
-      {#if previewUrl}
-        <img class="attach-thumb" src={previewUrl} alt="Attachment preview" />
-      {:else}
-        <span class="attach-icon">📄</span>
+    {@const file = chatsStore.pendingAttachment}
+    <dialog class="attachment-preview" use:openPreview aria-label="Attachment preview"
+      oncancel={(e) => { e.preventDefault(); chatsStore.clearPendingAttachment() }}>
+      <h2>Review attachment</h2>
+      {#if previewUrl && !previewFailed}
+        {#if file.type.startsWith('image/')}
+          <img src={previewUrl} alt={file.name} onerror={() => previewFailed = true} />
+        {:else if file.type.startsWith('video/')}
+          <!-- svelte-ignore a11y_media_has_caption -->
+          <video src={previewUrl} controls preload="metadata" onerror={() => previewFailed = true}></video>
+        {/if}
       {/if}
-      <div class="reply-info">
-        <span class="attach-name">{att.name}</span>
-        <span class="reply-text">{formatFileSize(att.size)} · Press Enter to send</span>
-      </div>
-      <button
-        type="button"
-        class="reply-close"
-        aria-label="Remove attachment"
-        onclick={() => chatsStore.clearPendingAttachment()}
-      >
-        ×
-      </button>
-    </div>
+      {#if previewFailed}<p>Preview unavailable for this format.</p>{/if}
+      <strong>{file.name}</strong>
+      <small>{formatFileSize(file.size)}</small>
+      <textarea aria-label="Attachment caption" placeholder="Add a caption" bind:value={text}></textarea>
+      {#if chatsStore.preview}<AttachmentProgress transfer={chatsStore.preview} />{/if}
+      <footer>
+        <button onclick={() => chatsStore.clearPendingAttachment()}>Cancel</button>
+        <button disabled={!canSend || voiceOpen || chatsStore.preview?.phase === 'failed'} onclick={submit}>Send</button>
+      </footer>
+    </dialog>
   {/if}
 
-  {#if composerLinkURL && !composerLinkDismissed && !chatsStore.pendingAttachment}
+  {#if !voiceOpen && composerLinkURL && !composerLinkDismissed && !chatsStore.pendingAttachment}
     <div class="link-preview-bar">
       <div class="link-preview-inner">
         <LinkPreviewCard url={composerLinkURL} compact />
@@ -411,20 +337,25 @@
       </div>
     </section>
   {/if}
+  {#if voiceOpen && chatsStore.activeChatId}
+    {#key chatsStore.activeChatId}
+      <VoiceRecorder chatId={chatsStore.activeChatId} {online} onClose={closeVoice} />
+    {/key}
+  {:else}
   <div class="composer">
     <button
       type="button"
       class="attach-btn"
       title="Attach image or file"
       aria-label="Attach image or file"
-      disabled={voiceState !== 'idle' || submitting || !online || chatsStore.uploadingMedia || chatsStore.activeChatId === null}
-      onclick={async () => { if (await chatsStore.pickAttachment()) await submit() }}
+      disabled={!online || chatsStore.uploadingMedia || chatsStore.activeChatId === null}
+      onclick={() => { pickerChat = chatsStore.activeChatId; picker.click() }}
     >
       📎
     </button>
 
     <button type="button" class="attach-btn" title="Send a sticker" aria-label="Send a sticker"
-      disabled={voiceState !== 'idle' || submitting || !online || chatsStore.uploadingMedia || !chatsStore.activeChatId}
+      disabled={!online || chatsStore.uploadingMedia || !chatsStore.activeChatId}
       aria-expanded={favorites !== null} onclick={() => favorites = favorites ? null : listFavoriteStickers()}>
       <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
         <path d="M14 21H6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v8l-7 7Zm0 0v-4a3 3 0 0 1 3-3h4"/>
@@ -446,30 +377,25 @@
         : 'Waiting for connection…'}
     ></textarea>
 
-    {#if voiceState !== 'idle'}
-      <span>{voiceState === 'starting' ? 'Opening mic…' : voiceState === 'ready' ? 'Voice message ready' : 'Recording'} {Math.floor(voiceSeconds / 60)}:{String(voiceSeconds % 60).padStart(2, '0')}</span>
-    {/if}
-    <button type="button" class="attach-btn"
-      title={voiceState === 'idle' ? 'Record voice message' : 'Discard recording'}
-      aria-label={voiceState === 'idle' ? 'Record voice message' : 'Discard recording'}
-      disabled={submitting || chatsStore.uploadingMedia || (voiceState === 'idle' && (!online || !chatsStore.activeChatId))}
-      onclick={() => voiceState === 'idle' ? void startVoice() : discardVoice()}>
-      {#if voiceState === 'idle'}
+    <button type="button" class="attach-btn" bind:this={microphoneButton}
+      title="Record voice message" aria-label="Record voice message"
+      disabled={chatsStore.uploadingMedia || !online || !chatsStore.activeChatId}
+      onclick={() => { favorites = null; chatsStore.sendError = null; voiceOpen = true }}>
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
           <rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5m-4 0h8"/>
         </svg>
-      {:else}×{/if}
     </button>
     <button
       type="button"
       class="send-btn"
-      disabled={voiceState === 'idle' ? !canSend : submitting || !online || !['recording','ready'].includes(voiceState)}
+      disabled={!canSend}
       aria-label="Send message"
-      onclick={() => voiceState === 'idle' ? void submit() : void sendVoice()}
+      onclick={submit}
     >
       {chatsStore.uploadingMedia ? 'Sending…' : 'Send'}
     </button>
   </div>
+  {/if}
 </div>
 
 <style>
@@ -553,41 +479,28 @@
     gap: 8px;
   }
 
-  .attach-bar {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 6px 10px;
-    border-radius: var(--radius-sm);
-    background-color: var(--bg-elevated);
+  .attachment-preview {
+    width: min(520px, 90vw);
+    max-height: 85vh;
+    box-sizing: border-box;
+    padding: 22px;
     border: 1px solid var(--border-subtle);
-  }
-
-  .attach-thumb {
-    width: 40px;
-    height: 40px;
-    border-radius: 4px;
-    object-fit: cover;
-    flex-shrink: 0;
-  }
-
-  .attach-icon {
-    font-size: 20px;
-    flex-shrink: 0;
-  }
-
-  .attach-name {
-    font-size: 12.5px;
-    font-weight: 600;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
     color: var(--text-primary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
-
-  .attach-bar .reply-info {
-    flex: 1;
+  .attachment-preview[open] { display: grid; gap: 12px; }
+  .attachment-preview::backdrop { background: rgb(0 0 0 / 65%); }
+  .attachment-preview h2 { margin: 0; font-size: 18px; }
+  .attachment-preview strong { overflow-wrap: anywhere; }
+  .attachment-preview small { color: var(--text-secondary); }
+  .attachment-preview img, .attachment-preview video {
+    width: 100%; max-height: 45vh; object-fit: contain; background: #111;
   }
+  .attachment-preview textarea { resize: vertical; padding: 8px; color: inherit; background: var(--bg-hover); }
+  .attachment-preview footer { display: flex; gap: 8px; justify-content: flex-end; }
+  .attachment-preview button { padding: 7px 16px; border-radius: var(--radius-sm); }
+  .attachment-preview button:last-child { background: var(--accent); }
 
   .attach-btn {
     width: 38px;

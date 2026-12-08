@@ -14,6 +14,7 @@
   import ForwardModal from './ForwardModal.svelte'
   import GroupInfoDrawer from './GroupInfoDrawer.svelte'
   import MessageBubble from './MessageBubble.svelte'
+  import AttachmentProgress from './AttachmentProgress.svelte'
   import MessageComposer from './MessageComposer.svelte'
   import MessageInfoDrawer from './MessageInfoDrawer.svelte'
 
@@ -176,6 +177,15 @@
 
   let visibleRows = $derived(rows.slice(visibleRange.start, visibleRange.end))
 
+  let outgoing = $derived(chatsStore.transfers.filter(t =>
+    t.confirmed && t.chat === chatsStore.activeChatId &&
+    !chatsStore.messages.some(message => message.id === t.messageId)
+  ))
+
+  $effect(() => {
+    if (outgoing.length) void tick().then(scrollToBottom)
+  })
+
   function scrollToBottom(): void {
     if (!scroller) return
     programmaticScroll = true
@@ -277,6 +287,8 @@
     }
   }
 
+  let voiceOpen = $state(false)
+
   function handleDragEnter(e: DragEvent): void {
     if (!activeChat || !e.dataTransfer?.types.includes('Files')) return
     e.preventDefault()
@@ -301,7 +313,7 @@
     e.preventDefault()
     dragDepth = 0
     dragOver = false
-    if (!activeChat) return
+    if (!activeChat || voiceOpen) return
     const file = e.dataTransfer?.files?.[0]
     if (file) {
       chatsStore.setPendingFile(file)
@@ -661,7 +673,7 @@
 
       {#if chatsStore.loadingChat && rows.length === 0}
         <div class="empty-messages">Loading messages…</div>
-      {:else if rows.length === 0}
+      {:else if rows.length === 0 && !outgoing.length}
         <div class="empty-messages">No messages cached in this chat yet.</div>
       {:else}
         <div class="virtual-canvas" style:height="{layout.totalHeight}px">
@@ -701,11 +713,21 @@
           {/each}
         </div>
       {/if}
+      {#each outgoing as transfer (transfer.id)}
+        <div class="outgoing-transfer">
+          <strong>{transfer.file.name}</strong>
+          {#if transfer.caption}<span>{transfer.caption}</span>{/if}
+          <AttachmentProgress {transfer} />
+          {#if transfer.phase === 'failed'}
+            <button onclick={() => chatsStore.discardTransfer(transfer)}>Dismiss</button>
+          {/if}
+        </div>
+      {/each}
     </div>
 
-    <MessageComposer />
+    <MessageComposer bind:voiceOpen />
 
-    {#if dragOver}
+    {#if dragOver && !voiceOpen}
       <div class="drop-overlay">
         <div class="drop-card">Drop image or file to attach</div>
       </div>
@@ -929,6 +951,12 @@
   .header-sub.typing {
     color: var(--accent);
     font-weight: 500;
+  }
+
+  .outgoing-transfer {
+    display: grid; gap: 6px; margin: 8px 16px 8px auto; padding: 12px;
+    width: min(320px, 80%); border-radius: var(--radius-md);
+    background: var(--bg-elevated); color: var(--text-primary); overflow-wrap: anywhere;
   }
 
   .msg-scroller {

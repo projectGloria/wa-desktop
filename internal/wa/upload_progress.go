@@ -1,0 +1,59 @@
+package wa
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+
+	"go.mau.fi/whatsmeow"
+)
+
+type progressKey struct{}
+type progressTransport struct{ http.RoundTripper }
+type progressBody struct {
+	io.ReadCloser
+	read, total int64
+	report      func(int64, int64)
+}
+
+func (b *progressBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.read += int64(n)
+		b.report(b.read, b.total)
+	}
+	return n, err
+}
+
+func (t progressTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if report, ok := req.Context().Value(progressKey{}).(func(int64, int64)); ok && req.Method == http.MethodPost && req.ContentLength > 0 {
+		req = req.Clone(req.Context())
+		req.Body = &progressBody{ReadCloser: req.Body, total: req.ContentLength, report: report}
+	}
+	return t.RoundTripper.RoundTrip(req)
+}
+
+type PreparedMedia struct {
+	Upload    whatsmeow.UploadResponse
+	MessageID string
+}
+
+// PrepareMedia encrypts and uploads media without creating a chat message.
+func (m *Manager) PrepareMedia(ctx context.Context, file *os.File, name string, report func(int64, int64)) (PreparedMedia, error) {
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || !cli.IsConnected() {
+		return PreparedMedia{}, errors.New("not connected to WhatsApp")
+	}
+	var prefix [512]byte
+	n, err := file.ReadAt(prefix[:], 0)
+	if err != nil && err != io.EOF {
+		return PreparedMedia{}, err
+	}
+	_, kind := classifyMedia(detectMimeType(name, prefix[:n]))
+	upload, err := cli.UploadReader(context.WithValue(ctx, progressKey{}, report), file, nil, kind)
+	return PreparedMedia{Upload: upload, MessageID: string(cli.GenerateMessageID())}, err
+}

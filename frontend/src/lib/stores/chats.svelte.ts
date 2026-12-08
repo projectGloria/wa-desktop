@@ -13,8 +13,11 @@ import {
   onBackendReady,
   onChatUpdateEvent,
   onContactEvent,
-  onFileDropEvent,
   onMediaEvent,
+  onAttachmentProgress,
+  prepareAttachment,
+  confirmAttachment,
+  cancelAttachment,
   onMessageEvent,
   onOpenChatEvent,
   onReactionEvent,
@@ -22,11 +25,9 @@ import {
   onSyncEvent,
   onTypingEvent,
   openMediaFile,
-  pickAttachmentPath,
   pickAndSendSticker,
   sendFavoriteSticker,
   pickCustomAvatar as apiPickCustomAvatar,
-  sendLocalFile,
   sendMessage,
   sendReaction as apiSendReaction,
   setActiveChat,
@@ -35,16 +36,26 @@ import {
   setChatMute,
   setChatPin,
   setCustomName as apiSetCustomName,
-  uploadMediaFile,
   type MediaEventPayload,
   type ReactionEventPayload,
   type TypingEventPayload,
 } from '../api/wa'
 
-export type PendingAttachment =
-  | { kind: 'file'; file: File; name: string; size: number }
-  | { kind: 'path'; path: string; name: string; size: number }
 import { formatJidLabel } from '../utils/format'
+
+export interface AttachmentTransfer {
+  id: string
+  chat: string
+  file: File
+  phase: 'preparing' | 'uploading' | 'ready' | 'sending' | 'failed'
+  percent: number
+  messageId: string
+  confirmed: boolean
+  caption: string
+  reply: string
+  error: string
+  controller: AbortController
+}
 
 const CHAT_PAGE_SIZE = 50
 const MSG_PAGE_SIZE = 50
@@ -79,7 +90,10 @@ class ChatsStore {
   loadingOlder = $state(false)
 
   replyTo = $state<store.Message | null>(null)
-  pendingAttachment = $state<PendingAttachment | null>(null)
+  transfers = $state<AttachmentTransfer[]>([])
+  previewId = $state<string | null>(null)
+  preview = $derived(this.transfers.find(t => t.id === this.previewId))
+  pendingAttachment = $derived(this.preview?.file ?? null)
   uploadingMedia = $state(false)
   sendError = $state<string | null>(null)
   mediaErrors = $state<Record<string, string>>({})
@@ -110,6 +124,13 @@ class ChatsStore {
   }
 
   init(): () => void {
+    const offProgress = onAttachmentProgress(({ id, percent }) => {
+      const transfer = this.transfers.find(t => t.id === id)
+      if (transfer && (transfer.phase === 'preparing' || transfer.phase === 'uploading')) {
+        transfer.phase = 'uploading'
+        transfer.percent = percent
+      }
+    })
     const offReady = onBackendReady(() => {
       void this.refreshSelfJID()
       void this.reloadChats()
@@ -134,11 +155,6 @@ class ChatsStore {
     })
     const offMedia = onMediaEvent((evt) => {
       this.handleMediaEvent(evt)
-    })
-    const offDrop = onFileDropEvent((evt) => {
-      if (this.activeChatId && evt?.path) {
-        this.setPendingPath(evt.path, evt.name, evt.size)
-      }
     })
     const offOpenChat = onOpenChatEvent((chatId) => {
       void this.selectChat(chatId)
@@ -166,6 +182,7 @@ class ChatsStore {
         clearTimeout(timer)
       }
       this.typingTimers.clear()
+      offProgress()
       offReady()
       offSync()
       offContact()
@@ -173,7 +190,6 @@ class ChatsStore {
       offReceipt()
       offTyping()
       offMedia()
-      offDrop()
       offOpenChat()
       offReaction()
       offChatUpdate()
@@ -194,7 +210,8 @@ class ChatsStore {
     this.messages = []
     this.hasMoreMessages = false
     this.replyTo = null
-    this.pendingAttachment = null
+    for (const transfer of [...this.transfers]) this.discardTransfer(transfer)
+    this.previewId = null
     this.uploadingMedia = false
     this.sendError = null
     this.mediaErrors = {}
@@ -206,19 +223,57 @@ class ChatsStore {
   }
 
   setPendingFile(file: File | null): void {
-    this.pendingAttachment = file
-      ? { kind: 'file', file, name: file.name || 'Pasted image', size: file.size }
-      : null
-    this.sendError = null
+    if (!this.activeChatId || this.uploadingMedia) return
+    this.clearPendingAttachment()
+    if (!file) return
+    const id = crypto.randomUUID()
+    this.transfers.push({
+      id, chat: this.activeChatId, file, phase: 'preparing', percent: 0, confirmed: false,
+      messageId: '', caption: '', reply: '', error: '', controller: new AbortController(),
+    })
+    this.previewId = id
+    void this.prepareTransfer(this.transfers[this.transfers.length - 1])
   }
 
-  setPendingPath(path: string, name: string, size: number): void {
-    this.pendingAttachment = { kind: 'path', path, name, size }
-    this.sendError = null
+  private async prepareTransfer(t: AttachmentTransfer) {
+    try {
+      t.messageId = await prepareAttachment(t.id, t.chat, t.file, t.controller.signal)
+      if (t.controller.signal.aborted) return
+      t.phase = 'ready'
+      t.percent = 100
+      if (t.confirmed) void this.finishTransfer(t)
+    } catch (err) {
+      if (!t.controller.signal.aborted) {
+        t.error = err instanceof Error ? err.message : String(err)
+        t.phase = 'failed'
+      }
+    }
+  }
+
+  private async finishTransfer(t: AttachmentTransfer) {
+    if (t.phase !== 'ready' || !t.confirmed) return
+    t.phase = 'sending'
+    try {
+      const message = await confirmAttachment(t.id, t.caption, t.reply)
+      if (this.activeChatId === t.chat && !this.messages.some(m => m.id === message.id)) {
+        this.messages = [...this.messages, message]
+      }
+      this.transfers = this.transfers.filter(other => other.id !== t.id)
+    } catch (err) {
+      t.error = err instanceof Error ? err.message : String(err)
+      t.phase = 'failed'
+    }
+  }
+
+  discardTransfer(t: AttachmentTransfer) {
+    t.controller.abort()
+    void cancelAttachment(t.id).catch(() => {})
+    this.transfers = this.transfers.filter(other => other.id !== t.id)
   }
 
   clearPendingAttachment(): void {
-    this.pendingAttachment = null
+    if (this.preview) this.discardTransfer(this.preview)
+    this.previewId = null
     this.sendError = null
   }
 
@@ -289,7 +344,7 @@ class ChatsStore {
     }
     void setActiveChat(chatId).catch(() => {})
     this.replyTo = null
-    this.pendingAttachment = null
+    if (switched) this.clearPendingAttachment()
     this.sendError = null
     this.loadingChat = true
     this.loadingOlder = false
@@ -417,31 +472,16 @@ class ChatsStore {
     return task
   }
 
-  async sendPendingAttachment(caption: string): Promise<boolean> {
-    const chatId = this.activeChatId
-    const att = this.pendingAttachment
-    if (!chatId || !att || this.uploadingMedia) return false
-
-    const reply = this.replyTo
-    const replyId = reply?.id ?? ''
-    this.sendError = null
-    this.uploadingMedia = true
-
-    try {
-      if (att.kind === 'path') {
-        await sendLocalFile(chatId, att.path, caption.trim(), replyId)
-      } else {
-        await uploadMediaFile(chatId, att.file, caption.trim(), replyId)
-      }
-      if (this.pendingAttachment === att) this.pendingAttachment = null
-      if (this.activeChatId === chatId && this.replyTo === reply) this.replyTo = null
-      return true
-    } catch (err) {
-      if (this.activeChatId === chatId) this.sendError = err instanceof Error ? err.message : String(err)
-      return false
-    } finally {
-      this.uploadingMedia = false
-    }
+  sendPendingAttachment(caption: string): boolean {
+    const t = this.preview
+    if (!t || t.chat !== this.activeChatId || t.phase === 'failed') return false
+    t.caption = caption.trim()
+    t.reply = this.replyTo?.id ?? ''
+    t.confirmed = true
+    this.replyTo = null
+    this.previewId = null
+    if (t.phase === 'ready') void this.finishTransfer(t)
+    return true
   }
 
   async sendSticker(id?: string): Promise<void> {
@@ -459,20 +499,6 @@ class ChatsStore {
       if (this.activeChatId === chatId) this.sendError = String(err)
     } finally {
       this.uploadingMedia = false
-    }
-  }
-
-  async pickAttachment(): Promise<boolean> {
-    const chatId = this.activeChatId
-    if (!chatId || this.uploadingMedia) return false
-    try {
-      const path = await pickAttachmentPath()
-      if (!path || this.activeChatId !== chatId) return false
-      this.setPendingPath(path, path.split(/[\\/]/).pop() || path, 0)
-      return true
-    } catch (err) {
-      if (this.activeChatId === chatId) this.sendError = err instanceof Error ? err.message : String(err)
-      return false
     }
   }
 

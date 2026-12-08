@@ -525,3 +525,30 @@ export function getContactInfo(chatId: string): Promise<wa.ContactInfo | null> {
 export function listChatMedia(chatId: string, kind: 'media' | 'docs' | 'links', limit = 60): Promise<store.Message[]> {
   return ListChatMedia(chatId, kind, limit)
 }
+
+export function onAttachmentProgress(handler: (event: { id: string; percent: number }) => void) {
+  return EventsOn('wa:attachment-progress', handler)
+}
+
+export async function prepareAttachment(id: string, chat: string, file: File, signal: AbortSignal) {
+  if (!file.size) throw new Error('Cannot send an empty file')
+  if (file.size > 64 * 1024 * 1024) throw new Error('The maximum file size is 64 MB')
+  const query = new URLSearchParams({ chat, name: file.name })
+  // WebView2 requires an in-memory body for disk-backed File objects.
+  const body = await file.arrayBuffer()
+  const res = await fetch(`/media/attachments/${id}?${query}`, { method: 'POST', body, signal })
+  if (!res.ok) throw new Error((await res.text()).trim() || 'Upload failed')
+  return await res.json() as string
+}
+
+export async function confirmAttachment(id: string, caption: string, reply: string) {
+  const res = await fetch(`/media/attachments/${id}`, {
+    method: 'PUT', body: JSON.stringify({ caption, reply }),
+  })
+  if (!res.ok) throw new Error((await res.text()).trim() || 'Sending failed')
+  return await res.json() as store.Message
+}
+
+export function cancelAttachment(id: string) {
+  return fetch(`/media/attachments/${id}`, { method: 'DELETE' })
+}

@@ -1,6 +1,7 @@
 package wa
 
 import (
+	"net/http"
 	"context"
 	"database/sql"
 	"errors"
@@ -198,6 +199,7 @@ func (m *Manager) initClient(ctx context.Context) error {
 
 	cliLog := waLog.Stdout("WA", "WARN", false)
 	cli := whatsmeow.NewClient(device, cliLog)
+	cli.SetMediaHTTPClient(&http.Client{Transport: progressTransport{http.DefaultTransport.(*http.Transport).Clone()}})
 	cli.ManualHistorySyncDownload = true
 	cli.EmitAppStateEventsOnFullSync = true
 	cli.BackgroundEventCtx = ctx

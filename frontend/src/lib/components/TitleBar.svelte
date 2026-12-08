@@ -58,7 +58,7 @@
 
 <header class="titlebar">
   <div class="titlebar-drag" role="presentation" ondblclick={handleToggleMaximise}>
-    <span class="brand-dot" aria-hidden="true"></span>
+    <img src="/app-icon.png" width="18" height="18" alt="" draggable="false" />
     <span class="brand-name">wa-desktop</span>
 
     <span
@@ -165,13 +165,6 @@
     font-weight: 600;
     color: var(--text-secondary);
     letter-spacing: 0.02em;
-  }
-
-  .brand-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background-color: var(--accent);
   }
 
   .status-pill {

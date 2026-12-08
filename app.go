@@ -32,9 +32,10 @@ const (
 
 // App holds the application lifecycle context and Wails-bound methods.
 type App struct {
-	ctx     context.Context
-	prefs   *desktop.PrefsStore
-	iconPNG []byte
+	attachments sync.Map // upload ID to *attachmentDraft
+	ctx         context.Context
+	prefs       *desktop.PrefsStore
+	iconPNG     []byte
 
 	mu           sync.Mutex
 	cache        *store.Store
@@ -220,6 +221,7 @@ func (a *App) failInit(err error) {
 }
 
 func (a *App) shutdown(ctx context.Context) {
+	a.cancelAttachmentDrafts()
 	a.mu.Lock()
 	a.shuttingDown = true
 	mgr := a.waMgr
@@ -311,6 +313,7 @@ func (a *App) Logout() error {
 	if err != nil {
 		return err
 	}
+	a.cancelAttachmentDrafts()
 	return mgr.Logout(a.ctx)
 }
 

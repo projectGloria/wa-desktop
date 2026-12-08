@@ -19,6 +19,10 @@ import (
 // requests to the media manager once initialized.
 func (a *App) mediaHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/media/attachments/") {
+			a.handleAttachment(w, r)
+			return
+		}
 		if r.URL.Path == "/media/favorite" && r.Method == http.MethodGet {
 			mgr, err := a.manager()
 			if err != nil {
