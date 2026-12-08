@@ -1,6 +1,6 @@
 id = "wa-desktop"
 name = "wa-desktop"
-version = "0.1.4"
+version = "0.1.5"
 main_exe = "wa-desktop.exe"
 icon = "build/windows/icon.ico"
 accent = "#00a884"
