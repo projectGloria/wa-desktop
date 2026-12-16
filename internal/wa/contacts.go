@@ -105,8 +105,11 @@ func (m *Manager) syncContactsFromStore(cli *whatsmeow.Client) {
 			}
 		}
 		if len(lids) > 0 {
-			if mapped, err := cli.Store.LIDs.GetManyPNsForLIDs(ctx, lids); err == nil {
-				lidToPN = mapped
+			lidToPN = make(map[types.JID]types.JID, len(lids))
+			for _, lid := range lids {
+				if pn, err := cli.Store.LIDs.GetPNForLID(ctx, lid); err == nil && !pn.IsEmpty() {
+					lidToPN[lid] = pn
+				}
 			}
 		}
 	}
