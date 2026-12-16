@@ -259,10 +259,6 @@ export function sendLocalFile(
   return SendLocalFile(chatId, filePath, caption, replyToId)
 }
 
-export function onFileDropEvent(handler: (evt: DroppedFilePayload) => void): () => void {
-  return EventsOn(EVENT_FILEDROP, handler)
-}
-
 export function getMediaCacheStats(): Promise<media.CacheStats> {
   return GetMediaCacheStats()
 }
@@ -533,7 +529,7 @@ export function onAttachmentProgress(handler: (event: { id: string; percent: num
 export async function prepareAttachment(id: string, chat: string, file: File, signal: AbortSignal) {
   if (!file.size) throw new Error('Cannot send an empty file')
   if (file.size > 64 * 1024 * 1024) throw new Error('The maximum file size is 64 MB')
-  const query = new URLSearchParams({ chat, name: file.name })
+  const query = new URLSearchParams({ chat, name: file.name || 'attachment' })
   // WebView2 requires an in-memory body for disk-backed File objects.
   const body = await file.arrayBuffer()
   const res = await fetch(`/media/attachments/${id}?${query}`, { method: 'POST', body, signal })

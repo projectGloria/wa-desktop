@@ -23,7 +23,11 @@ func (a *App) mediaHandler() http.Handler {
 			a.handleAttachment(w, r)
 			return
 		}
-		if r.URL.Path == "/media/favorite" && r.Method == http.MethodGet {
+		if r.URL.Path == "/media/favorite" {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
 			mgr, err := a.manager()
 			if err != nil {
 				http.Error(w, "offline", 503)

@@ -1,14 +1,20 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
+	"image"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -70,21 +76,39 @@ func NormalizeLinkURL(raw string) (string, *url.URL, error) {
 	return u.String(), u, nil
 }
 
+var blockedIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("2001:db8::/32"),
+}
+
 func isPublicIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	return !ip.IsLoopback() &&
-		!ip.IsPrivate() &&
-		!ip.IsLinkLocalUnicast() &&
-		!ip.IsLinkLocalMulticast() &&
-		!ip.IsMulticast() &&
-		!ip.IsUnspecified()
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	if addr, ok := netip.AddrFromSlice(ip); ok {
+		addr = addr.Unmap()
+		for _, pfx := range blockedIPPrefixes {
+			if pfx.Contains(addr) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func safeLinkHTTPClient() *http.Client {
 	dialer := &net.Dialer{Timeout: 4 * time.Second}
 	tr := &http.Transport{
+		MaxIdleConns:    16,
+		IdleConnTimeout: 30 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -94,12 +118,23 @@ func safeLinkHTTPClient() *http.Client {
 			if err != nil {
 				return nil, err
 			}
+			var lastErr error
+			tried := false
 			for _, ipAddr := range ips {
-				if isPublicIP(ipAddr.IP) {
-					return dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+				if !isPublicIP(ipAddr.IP) {
+					continue
 				}
+				tried = true
+				conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+				if dErr == nil {
+					return conn, nil
+				}
+				lastErr = dErr
 			}
-			return nil, errors.New("blocked non-public host")
+			if !tried {
+				return nil, errors.New("blocked non-public host")
+			}
+			return nil, lastErr
 		},
 	}
 	return &http.Client{
@@ -131,72 +166,112 @@ func (m *Manager) FetchLinkPreview(ctx context.Context, rawURL string) (*store.L
 		}
 	}
 
-	lp := &store.LinkPreview{
-		URL:       normURL,
-		Domain:    domain,
-		Title:     domain,
-		SiteName:  domain,
-		FetchedAt: time.Now().Unix(),
-	}
-
-	fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
-	client := safeLinkHTTPClient()
-	if isYouTubeHost(parsed.Hostname()) {
-		if yt, ytErr := fetchYouTubeOEmbed(fetchCtx, client, normURL); ytErr == nil && yt != nil {
-			if yt.Title != "" {
-				lp.Title = yt.Title
-			}
-			if yt.Description != "" {
-				lp.Description = yt.Description
-			}
-			if yt.SiteName != "" {
-				lp.SiteName = yt.SiteName
-			}
-			if yt.ImageURL != "" {
-				lp.ImageURL = yt.ImageURL
-			}
+	m.mu.Lock()
+	if existing, ok := m.linkInFlight[normURL]; ok {
+		m.mu.Unlock()
+		select {
+		case <-existing.done:
+			return existing.lp, existing.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 	}
+	call := &linkInFlightCall{done: make(chan struct{})}
+	if m.linkInFlight == nil {
+		m.linkInFlight = make(map[string]*linkInFlightCall)
+	}
+	m.linkInFlight[normURL] = call
+	m.mu.Unlock()
 
-	if lp.Title == domain || lp.Description == "" {
-		if og, ogErr := fetchHTMLMeta(fetchCtx, client, normURL); ogErr == nil && og != nil {
-			if og.Title != "" && lp.Title == domain {
-				lp.Title = og.Title
-			}
-			if og.Description != "" && lp.Description == "" {
-				lp.Description = og.Description
-			}
-			if og.SiteName != "" && lp.SiteName == domain {
-				lp.SiteName = og.SiteName
-			}
-			if og.ImageURL != "" && lp.ImageURL == "" {
-				lp.ImageURL = og.ImageURL
+	go func() {
+		lp := &store.LinkPreview{
+			URL:       normURL,
+			Domain:    domain,
+			Title:     domain,
+			SiteName:  domain,
+			FetchedAt: time.Now().Unix(),
+		}
+
+		fetchCtx, cancel := context.WithTimeout(m.opCtx(), 5*time.Second)
+		defer cancel()
+
+		client := m.linkHTTPCli
+		if client == nil {
+			client = safeLinkHTTPClient()
+		}
+		fetchedMeta := false
+		if isYouTubeHost(parsed.Hostname()) {
+			if yt, ytErr := fetchYouTubeOEmbed(fetchCtx, client, normURL); ytErr == nil && yt != nil {
+				fetchedMeta = true
+				if yt.Title != "" {
+					lp.Title = yt.Title
+				}
+				if yt.Description != "" {
+					lp.Description = yt.Description
+				}
+				if yt.SiteName != "" {
+					lp.SiteName = yt.SiteName
+				}
+				if yt.ImageURL != "" {
+					lp.ImageURL = yt.ImageURL
+				}
 			}
 		}
-	}
 
-	if lp.ImageURL != "" {
-		if imgPath, imgErr := m.downloadLinkThumb(fetchCtx, client, normURL, lp.ImageURL); imgErr == nil && imgPath != "" {
-			lp.ImagePath = imgPath
-			lp.HasImage = true
+		if lp.Title == domain || lp.Description == "" {
+			if og, ogErr := fetchHTMLMeta(fetchCtx, client, normURL); ogErr == nil && og != nil {
+				fetchedMeta = true
+				if og.Title != "" && lp.Title == domain {
+					lp.Title = og.Title
+				}
+				if og.Description != "" && lp.Description == "" {
+					lp.Description = og.Description
+				}
+				if og.SiteName != "" && lp.SiteName == domain {
+					lp.SiteName = og.SiteName
+				}
+				if og.ImageURL != "" && lp.ImageURL == "" {
+					lp.ImageURL = og.ImageURL
+				}
+			}
 		}
-	}
 
-	if m.store != nil {
-		_ = m.store.UpsertLinkPreview(ctx, *lp)
+		if lp.ImageURL != "" {
+			if imgPath, imgErr := m.downloadLinkThumb(fetchCtx, client, normURL, lp.ImageURL); imgErr == nil && imgPath != "" {
+				lp.ImagePath = imgPath
+				lp.HasImage = true
+			}
+		}
+
+		if m.store != nil && fetchedMeta {
+			_ = m.store.UpsertLinkPreview(m.opCtx(), *lp)
+		}
+
+		m.mu.Lock()
+		call.lp = lp
+		close(call.done)
+		delete(m.linkInFlight, normURL)
+		m.mu.Unlock()
+	}()
+
+	select {
+	case <-call.done:
+		return call.lp, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	return lp, nil
 }
 
-// ReadLinkThumbBytes reads the cached link preview thumbnail bytes (if any) for outgoing WhatsApp previews.
+// ReadLinkThumbBytes reads the cached link preview thumbnail bytes (if JPEG) for outgoing WhatsApp previews.
 func (m *Manager) ReadLinkThumbBytes(lp *store.LinkPreview) []byte {
 	if lp == nil || lp.ImagePath == "" {
 		return nil
 	}
 	data, err := os.ReadFile(lp.ImagePath)
-	if err != nil || len(data) == 0 || len(data) > 256<<10 {
+	if err != nil || len(data) < 2 || len(data) > 256<<10 {
+		return nil
+	}
+	if data[0] != 0xFF || data[1] != 0xD8 {
 		return nil
 	}
 	return data
@@ -345,15 +420,26 @@ func (m *Manager) downloadLinkThumb(ctx context.Context, client *http.Client, pa
 		return "", errors.New("unsupported link thumb mime")
 	}
 
+	raw, rErr := io.ReadAll(io.LimitReader(resp.Body, maxLinkThumbBytes+1))
+	if rErr != nil || len(raw) == 0 || len(raw) > maxLinkThumbBytes {
+		return "", errors.New("failed to read link thumb")
+	}
+	if img, _, decErr := image.Decode(bytes.NewReader(raw)); decErr == nil && img != nil {
+		var buf bytes.Buffer
+		if encErr := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); encErr == nil && buf.Len() > 0 {
+			raw = buf.Bytes()
+		}
+	}
+
 	dst := filepath.Join(m.thumbsDir, "link-"+mediaHash("link", pageURL)+".jpg")
 	f, err := os.CreateTemp(m.thumbsDir, ".tmp-*")
 	if err != nil {
 		return "", err
 	}
 	tmp := f.Name()
-	n, cErr := io.Copy(f, io.LimitReader(resp.Body, maxLinkThumbBytes+1))
+	_, wErr := f.Write(raw)
 	clErr := f.Close()
-	if cErr != nil || clErr != nil || n == 0 || n > maxLinkThumbBytes {
+	if wErr != nil || clErr != nil {
 		_ = os.Remove(tmp)
 		return "", errors.New("failed to save link thumb")
 	}

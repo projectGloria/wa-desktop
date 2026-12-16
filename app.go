@@ -175,6 +175,7 @@ func (a *App) initBackend() {
 		},
 	})
 	if err != nil {
+		mediaMgr.Close()
 		_ = cache.Close()
 		a.failInit(fmt.Errorf("init whatsapp manager: %w", err))
 		return

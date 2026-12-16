@@ -63,7 +63,7 @@
 
     const tag = (e.target as HTMLElement | null)?.tagName
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
-    if (document.querySelector('[role="dialog"], [role="menu"]')) return
+    if (document.querySelector('[role="dialog"], [role="menu"], dialog[open], .voice-recorder')) return
 
     if (e.key === 'ArrowDown') {
       e.preventDefault()
@@ -87,7 +87,13 @@
 />
 
 <div class="app-root">
-  <TitleBar onOpenSettings={() => (settingsOpen = true)} />
+  <TitleBar
+    onOpenSettings={() => {
+      quickSwitchOpen = false
+      searchOpen = false
+      settingsOpen = true
+    }}
+  />
 
   {#if connection.status.state === 'logged_out'}
     <main class="login-shell">

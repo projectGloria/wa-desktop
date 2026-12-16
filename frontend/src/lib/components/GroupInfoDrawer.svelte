@@ -136,6 +136,15 @@
   }
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (!e.defaultPrevented && chatId && e.key === 'Escape') {
+      e.preventDefault()
+      onClose()
+    }
+  }}
+/>
+
 {#if chatId}
   <aside class="drawer" aria-label="Group info">
     <header class="drawer-head">

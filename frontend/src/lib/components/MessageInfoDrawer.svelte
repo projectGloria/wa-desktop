@@ -2,7 +2,7 @@
   import { untrack } from 'svelte'
   import type { store } from '../../../wailsjs/go/models'
   import { getMessageInfo } from '../api/wa'
-  import { formatChatTimestamp, formatTime } from '../utils/format'
+  import { dayKey, formatChatTimestamp, formatTime } from '../utils/format'
   import Avatar from './Avatar.svelte'
 
   interface Props {
@@ -43,6 +43,8 @@
 
   function formatReceiptTime(ts?: number): string {
     if (!ts) return ''
+    const todayKey = dayKey(Math.floor(Date.now() / 1000))
+    if (dayKey(ts) === todayKey) return `Today ${formatTime(ts)}`
     return `${formatChatTimestamp(ts)} ${formatTime(ts)}`
   }
 
@@ -53,7 +55,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (message && e.key === 'Escape') {
+    if (!e.defaultPrevented && message && e.key === 'Escape') {
       e.preventDefault()
       onClose()
     }

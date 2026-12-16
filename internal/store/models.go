@@ -36,6 +36,7 @@ type MessageMedia struct {
 // Message represents a single WhatsApp message row in the local cache.
 type Message struct {
 	ID             string        `json:"id"`
+	Seq            int64         `json:"seq,omitempty"`
 	ChatID         string        `json:"chatId"`
 	SenderJID      string        `json:"senderJid"`
 	SenderName     string        `json:"senderName,omitempty"`

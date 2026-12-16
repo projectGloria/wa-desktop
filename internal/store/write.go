@@ -30,20 +30,22 @@ func (s *Store) UpsertMessage(ctx context.Context, msg Message, media *MediaReco
 		unreadInc = 1
 	}
 
+	isEdit := msg.Edited || !inserted
 	const chatSQL = `
 INSERT INTO chats (id, is_group, unread_count, last_message_id, last_message_preview, last_message_ts, hidden)
 VALUES (?, ?, ?, ?, ?, ?, 0)
 ON CONFLICT(id) DO UPDATE SET
 	is_group = CASE WHEN excluded.is_group = 1 THEN 1 ELSE chats.is_group END,
 	unread_count = chats.unread_count + ?,
-	last_message_id = CASE WHEN excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_id ELSE chats.last_message_id END,
-	last_message_preview = CASE WHEN excluded.last_message_ts >= chats.last_message_ts OR chats.last_message_id = excluded.last_message_id THEN excluded.last_message_preview ELSE chats.last_message_preview END,
-	last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts),
+	last_message_id = CASE WHEN ? = 0 AND excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_id ELSE chats.last_message_id END,
+	last_message_preview = CASE WHEN (? = 0 AND excluded.last_message_ts >= chats.last_message_ts) OR chats.last_message_id = excluded.last_message_id THEN excluded.last_message_preview ELSE chats.last_message_preview END,
+	last_message_ts = CASE WHEN ? = 0 THEN MAX(chats.last_message_ts, excluded.last_message_ts) ELSE chats.last_message_ts END,
 	hidden = CASE WHEN ? = 1 THEN 0 ELSE chats.hidden END;
 `
 	if _, err := tx.ExecContext(
 		ctx, chatSQL,
-		msg.ChatID, boolToInt(isGroup), unreadInc, msg.ID, preview, msg.Timestamp, unreadInc, boolToInt(inserted),
+		msg.ChatID, boolToInt(isGroup), unreadInc, msg.ID, preview, msg.Timestamp,
+		unreadInc, boolToInt(isEdit), boolToInt(isEdit), boolToInt(isEdit), boolToInt(inserted),
 	); err != nil {
 		return fmt.Errorf("upsert chat for message: %w", err)
 	}
@@ -97,13 +99,13 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
 	is_group = CASE WHEN excluded.is_group = 1 THEN 1 ELSE chats.is_group END,
-	unread_count = CASE WHEN chats.last_message_ts = 0 AND excluded.unread_count > chats.unread_count THEN excluded.unread_count ELSE chats.unread_count END,
+	unread_count = CASE WHEN chats.unread_count = 0 AND excluded.unread_count > 0 THEN excluded.unread_count ELSE chats.unread_count END,
 	last_message_id = CASE WHEN excluded.last_message_id != '' AND excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_id ELSE chats.last_message_id END,
 	last_message_preview = CASE WHEN excluded.last_message_id != '' AND excluded.last_message_ts >= chats.last_message_ts AND excluded.last_message_preview != '' THEN excluded.last_message_preview ELSE chats.last_message_preview END,
 	last_message_ts = CASE WHEN excluded.last_message_id != '' OR chats.last_message_id = '' THEN MAX(chats.last_message_ts, excluded.last_message_ts) ELSE chats.last_message_ts END,
-	archived = CASE WHEN chats.last_message_ts = 0 THEN excluded.archived ELSE chats.archived END,
-	pinned = CASE WHEN chats.last_message_ts = 0 THEN excluded.pinned ELSE chats.pinned END,
-	mute_until = CASE WHEN chats.last_message_ts = 0 THEN excluded.mute_until ELSE chats.mute_until END;
+	archived = CASE WHEN chats.last_message_ts = 0 THEN excluded.archived ELSE MAX(chats.archived, excluded.archived) END,
+	pinned = CASE WHEN chats.last_message_ts = 0 OR chats.pinned = 0 THEN excluded.pinned ELSE chats.pinned END,
+	mute_until = CASE WHEN chats.last_message_ts = 0 OR chats.mute_until = 0 THEN excluded.mute_until ELSE chats.mute_until END;
 `)
 		if err != nil {
 			return fmt.Errorf("prepare chat batch: %w", err)
@@ -180,7 +182,7 @@ func (s *Store) UpdateReceipts(ctx context.Context, chatID string, messageIDs []
 	stmt, err := tx.PrepareContext(ctx, `
 UPDATE messages
 SET status = ?
-WHERE chat_id = ? AND id = ? AND (
+WHERE chat_id = ? AND id = ? AND from_me = 1 AND (
 	CASE status
 		WHEN 'played' THEN 4
 		WHEN 'read' THEN 3
@@ -216,6 +218,15 @@ func (s *Store) MarkChatRead(ctx context.Context, chatID string) error {
 	_, err := s.db.ExecContext(ctx, "UPDATE chats SET unread_count = 0 WHERE id = ?;", chatID)
 	if err != nil {
 		return fmt.Errorf("mark chat read: %w", err)
+	}
+	return nil
+}
+
+// MarkChatUnread ensures a chat has at least 1 unread item when marked unread from another device.
+func (s *Store) MarkChatUnread(ctx context.Context, chatID string) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE chats SET unread_count = MAX(unread_count, 1) WHERE id = ?;", chatID)
+	if err != nil {
+		return fmt.Errorf("mark chat unread: %w", err)
 	}
 	return nil
 }
@@ -347,6 +358,13 @@ ON CONFLICT(chat_id, id) DO UPDATE SET
 		WHEN excluded.edited = 1 OR messages.body = '' THEN excluded.body
 		ELSE messages.body
 	END,
+	timestamp = CASE
+		WHEN messages.edited = 1 AND excluded.edited = 0 AND excluded.timestamp > 0 THEN MIN(messages.timestamp, excluded.timestamp)
+		ELSE messages.timestamp
+	END,
+	reply_to_id = CASE WHEN messages.reply_to_id = '' AND excluded.reply_to_id != '' THEN excluded.reply_to_id ELSE messages.reply_to_id END,
+	reply_to_sender = CASE WHEN messages.reply_to_id = '' AND excluded.reply_to_id != '' THEN excluded.reply_to_sender ELSE messages.reply_to_sender END,
+	reply_to_preview = CASE WHEN messages.reply_to_id = '' AND excluded.reply_to_id != '' THEN excluded.reply_to_preview ELSE messages.reply_to_preview END,
 	edited = MAX(messages.edited, excluded.edited),
 	deleted = MAX(messages.deleted, excluded.deleted),
 	status = CASE
@@ -394,6 +412,9 @@ func mediaUpsertArgs(md MediaRecord) []any {
 func upsertMessageTx(ctx context.Context, tx *sql.Tx, m Message) (bool, error) {
 	var exists int
 	err := tx.QueryRowContext(ctx, "SELECT 1 FROM messages WHERE chat_id = ? AND id = ?", m.ChatID, m.ID).Scan(&exists)
+	if err != nil && err != sql.ErrNoRows {
+		return false, fmt.Errorf("check message exists: %w", err)
+	}
 	inserted := err == sql.ErrNoRows
 
 	if _, err := tx.ExecContext(

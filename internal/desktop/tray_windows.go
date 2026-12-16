@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -77,6 +78,7 @@ var (
 	procCreatePopupMenu       = user32.NewProc("CreatePopupMenu")
 	procAppendMenuW           = user32.NewProc("AppendMenuW")
 	procTrackPopupMenu        = user32.NewProc("TrackPopupMenu")
+	procEndMenu               = user32.NewProc("EndMenu")
 	procDestroyMenu           = user32.NewProc("DestroyMenu")
 	procGetCursorPos          = user32.NewProc("GetCursorPos")
 	procSetForegroundWindow   = user32.NewProc("SetForegroundWindow")
@@ -184,6 +186,7 @@ type Tray struct {
 	unreadCount     atomic.Int64
 	closed          atomic.Bool
 	done            chan struct{}
+	lastClickAt     time.Time
 }
 
 var (
@@ -232,12 +235,16 @@ func (t *Tray) Close() {
 	if t == nil || !t.closed.CompareAndSwap(false, true) {
 		return
 	}
+	_, _, _ = procEndMenu.Call()
 	if t.hwnd != 0 {
 		const wmCancelMode = 0x001F
 		_, _, _ = procPostMessageW.Call(t.hwnd, wmCancelMode, 0, 0)
 		_, _, _ = procPostMessageW.Call(t.hwnd, wmAppQuitLoop, 0, 0)
 	}
-	<-t.done
+	select {
+	case <-t.done:
+	case <-time.After(2 * time.Second):
+	}
 }
 
 func (t *Tray) runLoop(normalImg, unreadImg *image.RGBA, ready chan<- error) {
@@ -406,7 +413,9 @@ func (t *Tray) showContextMenu() {
 		t.hwnd,
 		0,
 	)
-	_, _, _ = procPostMessageW.Call(t.hwnd, 0, 0, 0)
+	if !t.closed.Load() {
+		_, _, _ = procPostMessageW.Call(t.hwnd, 0, 0, 0)
+	}
 }
 
 func appendMenuItem(menu, flags, id uintptr, label string) {
@@ -429,9 +438,15 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		case wmAppTray:
 			switch uint32(lParam & 0xFFFF) {
 			case wmLButtonUp:
-				if t.cb.OnToggleWindow != nil {
-					go t.cb.OnToggleWindow()
+				now := time.Now()
+				if now.Sub(t.lastClickAt) > 350*time.Millisecond {
+					t.lastClickAt = now
+					if t.cb.OnToggleWindow != nil {
+						go t.cb.OnToggleWindow()
+					}
 				}
+			case wmLButtonDblClk:
+				t.lastClickAt = time.Now()
 			case wmRButtonUp, wmContextMenu:
 				t.showContextMenu()
 			}

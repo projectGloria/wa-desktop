@@ -88,6 +88,7 @@
   }
 
   async function start() {
+    releaseMic()
     releasePreview()
     issue = ''
     phase = 'opening'
@@ -112,7 +113,8 @@
       if (!alive || recorder !== current) return
       phase = 'recording'
       segmentStart = performance.now()
-      mic.getAudioTracks()[0].onended = stop
+      const track = mic.getAudioTracks()[0]
+      if (track) track.onended = stop
       timer = setInterval(() => {
         if (phase !== 'recording') return
         seconds = recordedSeconds + (performance.now() - segmentStart) / 1000
@@ -201,7 +203,7 @@
       </button>
       <audio bind:this={player} src={url} preload="auto" onplay={() => playing = true} onpause={() => playing = false}
         onloadedmetadata={() => { if (Number.isFinite(player.duration) && player.duration > 0) seconds = player.duration }}
-        ontimeupdate={() => position = player.currentTime} onended={() => playing = false}></audio>
+        ontimeupdate={() => position = player.currentTime} onended={() => { playing = false; position = seconds }}></audio>
     {:else if phase === 'recording' || phase === 'paused'}
       <button class="round" bind:this={primary} onclick={toggleRecording}
         aria-label={phase === 'paused' ? 'Resume recording' : 'Pause recording'} title={phase === 'paused' ? 'Resume recording' : 'Pause recording'}>

@@ -60,8 +60,10 @@ func (m *Manager) handleContact(evt *events.Contact) {
 		log.Printf("wa: update contact failed: %v", err)
 		return
 	}
-	if m.cb.OnContact != nil && len(candidates) > 0 {
-		m.cb.OnContact(ContactEvent{JID: candidates[0]})
+	if m.cb.OnContact != nil {
+		for _, id := range candidates {
+			m.cb.OnContact(ContactEvent{JID: id})
+		}
 	}
 }
 
@@ -86,19 +88,30 @@ func (m *Manager) syncContactsFromStore(cli *whatsmeow.Client) {
 	}
 
 	pns := make([]types.JID, 0, len(all))
+	lids := make([]types.JID, 0)
 	for jid := range all {
 		if jid.Server == types.DefaultUserServer {
 			pns = append(pns, jid)
+		} else if jid.Server == types.HiddenUserServer {
+			lids = append(lids, jid)
 		}
 	}
 	var pnToLID map[types.JID]types.JID
-	if cli.Store.LIDs != nil && len(pns) > 0 {
-		if mapped, err := cli.Store.LIDs.GetManyLIDsForPNs(ctx, pns); err == nil {
-			pnToLID = mapped
+	var lidToPN map[types.JID]types.JID
+	if cli.Store.LIDs != nil {
+		if len(pns) > 0 {
+			if mapped, err := cli.Store.LIDs.GetManyLIDsForPNs(ctx, pns); err == nil {
+				pnToLID = mapped
+			}
+		}
+		if len(lids) > 0 {
+			if mapped, err := cli.Store.LIDs.GetManyPNsForLIDs(ctx, lids); err == nil {
+				lidToPN = mapped
+			}
 		}
 	}
 
-	contacts := make([]store.Contact, 0, len(all)+len(pnToLID))
+	contacts := make([]store.Contact, 0, len(all)+len(pnToLID)+len(lidToPN))
 	for jid, info := range all {
 		if shouldIgnoreChat(jid) {
 			continue
@@ -121,6 +134,13 @@ func (m *Manager) syncContactsFromStore(cli *whatsmeow.Client) {
 		if lid, ok := pnToLID[jid]; ok && !lid.IsEmpty() {
 			contacts = append(contacts, store.Contact{
 				JID:      canonicalJID(lid),
+				FullName: fullName,
+				PushName: info.PushName,
+			})
+		}
+		if pn, ok := lidToPN[jid]; ok && !pn.IsEmpty() {
+			contacts = append(contacts, store.Contact{
+				JID:      canonicalJID(pn),
 				FullName: fullName,
 				PushName: info.PushName,
 			})

@@ -180,19 +180,21 @@
   // Reset typing/voice/favorites and save/restore draft text on chat switch
   $effect(() => {
     const current = chatsStore.activeChatId
-    if (prevChatId && prevChatId !== current) {
-      if (text.trim()) {
-        drafts.set(prevChatId, text)
-      } else {
-        drafts.delete(prevChatId)
+    untrack(() => {
+      if (prevChatId && prevChatId !== current) {
+        if (text.trim()) {
+          drafts.set(prevChatId, text)
+        } else {
+          drafts.delete(prevChatId)
+        }
+        text = current ? (drafts.get(current) ?? '') : ''
+        favorites = null
+        voiceOpen = false
+        stopTyping(prevChatId)
+        queueMicrotask(resizeTextarea)
       }
-      text = current ? (drafts.get(current) ?? '') : ''
-      favorites = null
-      voiceOpen = false
-      stopTyping(prevChatId)
-      queueMicrotask(resizeTextarea)
-    }
-    prevChatId = current
+      prevChatId = current
+    })
     return () => {
       stopTyping(current)
     }
@@ -211,7 +213,7 @@
       composerLinkDismissed = false
       return
     }
-    if (found !== composerLinkURL) {
+    if (found !== untrack(() => composerLinkURL)) {
       composerLinkDismissed = false
     }
     linkDetectTimer = setTimeout(() => {

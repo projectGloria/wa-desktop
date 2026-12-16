@@ -34,8 +34,14 @@
   }
 
   function triggerDownload(): void {
+    localFailed = false
     void chatsStore.downloadMedia(message.chatId, message.id)
   }
+
+  $effect(() => {
+    void message.id
+    localFailed = false
+  })
 
   function triggerOpen(): void {
     void chatsStore.openMedia(message.chatId, message.id)
@@ -91,6 +97,10 @@
           loading="lazy"
           decoding="async"
           onload={() => onMediaLoaded?.()}
+          onerror={() => {
+            localFailed = true
+            onMediaLoaded?.()
+          }}
         />
       </button>
     {:else}
@@ -152,6 +162,10 @@
         controls
         preload="metadata"
         onloadedmetadata={() => onMediaLoaded?.()}
+        onerror={() => {
+          localFailed = true
+          onMediaLoaded?.()
+        }}
       >
         <track kind="captions" />
       </video>
@@ -199,6 +213,10 @@
         controls
         preload="metadata"
         onloadedmetadata={() => onMediaLoaded?.()}
+        onerror={() => {
+          localFailed = true
+          onMediaLoaded?.()
+        }}
       ></audio>
     {:else}
       <button

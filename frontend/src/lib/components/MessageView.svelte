@@ -182,9 +182,22 @@
     !chatsStore.messages.some(message => message.id === t.messageId)
   ))
 
+  let prevOutgoingCount = 0
   $effect(() => {
-    if (outgoing.length) void tick().then(scrollToBottom)
+    const count = outgoing.length
+    if (count > prevOutgoingCount || (count > 0 && stickToBottom)) {
+      void tick().then(scrollToBottom)
+    }
+    prevOutgoingCount = count
   })
+
+  function clearProgrammaticScrollSoon(): void {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        programmaticScroll = false
+      })
+    })
+  }
 
   function scrollToBottom(): void {
     if (!scroller) return
@@ -193,9 +206,7 @@
     scroller.scrollTop = target
     scrollTop = scroller.scrollTop
     lastScrollTop = scrollTop
-    requestAnimationFrame(() => {
-      programmaticScroll = false
-    })
+    clearProgrammaticScrollSoon()
   }
 
   function scheduleHeightFlush(): void {
@@ -216,9 +227,7 @@
           scroller.scrollTop = Math.max(0, scroller.scrollTop + delta)
           scrollTop = scroller.scrollTop
           lastScrollTop = scrollTop
-          requestAnimationFrame(() => {
-            programmaticScroll = false
-          })
+          clearProgrammaticScrollSoon()
         }
       })
     })
@@ -337,9 +346,7 @@
         scroller.scrollTop = scroller.scrollTop + delta
         scrollTop = scroller.scrollTop
         lastScrollTop = scrollTop
-        requestAnimationFrame(() => {
-          programmaticScroll = false
-        })
+        clearProgrammaticScrollSoon()
       }
     } finally {
       fetchingOlder = false
@@ -347,7 +354,7 @@
   }
 
   function handleScroll(): void {
-    if (!scroller || scrollRafPending) return
+    if (!scroller || scrollRafPending || programmaticScroll) return
     scrollRafPending = true
     requestAnimationFrame(() => {
       scrollRafPending = false
@@ -469,6 +476,7 @@
   onkeydown={(e) => {
     if (lightbox && e.key === 'Escape') {
       e.preventDefault()
+      e.stopImmediatePropagation()
       lightbox = null
     }
   }}
@@ -539,7 +547,10 @@
             class:active={groupInfoOpen}
             title="Group info & participants"
             aria-label="Group info"
-            onclick={() => (groupInfoOpen = !groupInfoOpen)}
+            onclick={() => {
+              messageInfoTarget = null
+              groupInfoOpen = !groupInfoOpen
+            }}
           >
             ℹ
           </button>

@@ -75,6 +75,14 @@ function compareChats(a: store.Chat, b: store.Chat): number {
   return b.id.localeCompare(a.id)
 }
 
+function compareMessages(a: store.Message, b: store.Message): number {
+  if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp
+  const seqA = a.seq ?? 0
+  const seqB = b.seq ?? 0
+  if (seqA !== seqB) return seqA - seqB
+  return a.id.localeCompare(b.id)
+}
+
 class ChatsStore {
   chats = $state<store.Chat[]>([])
   hasMoreChats = $state(true)
@@ -112,6 +120,10 @@ class ChatsStore {
   private typingTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private sendQueues = new Map<string, Promise<void>>()
   private selectToken = 0
+  private cursorTs = 0
+  private cursorId = ''
+  private pendingReload = false
+  private pendingLiveChatId: string | null = null
 
   get activeChat(): store.Chat | null {
     if (!this.activeChatId) return null
@@ -197,10 +209,19 @@ class ChatsStore {
   }
 
   reset(): void {
+    this.selectToken++
     if (this.toastTimer) {
       clearTimeout(this.toastTimer)
       this.toastTimer = null
     }
+    if (this.syncDebounce) {
+      clearTimeout(this.syncDebounce)
+      this.syncDebounce = null
+    }
+    for (const timer of this.typingTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.typingTimers.clear()
     this.toast = null
     this.chats = []
     this.hasMoreChats = false
@@ -209,6 +230,16 @@ class ChatsStore {
     void setActiveChat('').catch(() => {})
     this.messages = []
     this.hasMoreMessages = false
+    this.loadingChat = false
+    this.loadingOlder = false
+    this.loadingChats = false
+    this.pendingReload = false
+    this.pendingLiveChatId = null
+    this.cursorTs = 0
+    this.cursorId = ''
+    this.selfJID = ''
+    this.selfIDs = []
+    this.avatarVersions = {}
     this.replyTo = null
     for (const transfer of [...this.transfers]) this.discardTransfer(transfer)
     this.previewId = null
@@ -289,12 +320,24 @@ class ChatsStore {
   }
 
   async reloadChats(): Promise<void> {
-    if (this.loadingChats) return
+    if (this.loadingChats) {
+      this.pendingReload = true
+      return
+    }
     this.loadingChats = true
     try {
       const fetchLimit = Math.min(200, Math.max(CHAT_PAGE_SIZE, this.chats.length))
       const page = await getChats(0, '', fetchLimit)
-      let nextChats = page ?? []
+      const list = page ?? []
+      if (list.length > 0) {
+        const last = list[list.length - 1]
+        this.cursorTs = last.lastMessageTs
+        this.cursorId = last.id
+      } else {
+        this.cursorTs = 0
+        this.cursorId = ''
+      }
+      let nextChats = list
       if (
         this.activeChatId &&
         !nextChats.some((c) => c.id === this.activeChatId)
@@ -305,24 +348,30 @@ class ChatsStore {
         }
       }
       this.chats = nextChats
-      this.hasMoreChats = (page?.length ?? 0) === fetchLimit
+      this.hasMoreChats = list.length === fetchLimit
     } catch {
       // Cache may still be initializing before wa:ready fires
     } finally {
       this.loadingChats = false
+      if (this.pendingReload) {
+        this.pendingReload = false
+        void this.reloadChats()
+      }
     }
   }
 
   async loadMoreChats(): Promise<void> {
-    if (this.loadingChats || !this.hasMoreChats || this.chats.length === 0) return
-    const last = this.chats[this.chats.length - 1]
+    if (this.loadingChats || !this.hasMoreChats || !this.cursorId) return
     this.loadingChats = true
     try {
-      const next = await getChats(last.lastMessageTs, last.id, CHAT_PAGE_SIZE)
+      const next = await getChats(this.cursorTs, this.cursorId, CHAT_PAGE_SIZE)
       if (!next || next.length === 0) {
         this.hasMoreChats = false
         return
       }
+      const last = next[next.length - 1]
+      this.cursorTs = last.lastMessageTs
+      this.cursorId = last.id
       const seen = new Set(this.chats.map((c) => c.id))
       const appended = next.filter((c) => !seen.has(c.id))
       this.chats = [...this.chats, ...appended]
@@ -331,6 +380,10 @@ class ChatsStore {
       // Ignore transient load-more errors
     } finally {
       this.loadingChats = false
+      if (this.pendingReload) {
+        this.pendingReload = false
+        void this.reloadChats()
+      }
     }
   }
 
@@ -391,6 +444,10 @@ class ChatsStore {
     } finally {
       if (token === this.selectToken) {
         this.loadingChat = false
+        if (this.pendingLiveChatId === chatId) {
+          this.pendingLiveChatId = null
+          void this.handleIncomingMessage(chatId)
+        }
       }
     }
   }
@@ -572,7 +629,11 @@ class ChatsStore {
       // Ignore
     }
 
-    if (this.activeChatId !== chatId || this.loadingChat) return
+    if (this.activeChatId !== chatId) return
+    if (this.loadingChat) {
+      this.pendingLiveChatId = chatId
+      return
+    }
     const token = this.selectToken
 
     try {
@@ -582,9 +643,7 @@ class ChatsStore {
       for (const m of latest) {
         byId.set(m.id, m)
       }
-      this.messages = Array.from(byId.values()).sort((a, b) =>
-        a.timestamp !== b.timestamp ? a.timestamp - b.timestamp : a.id.localeCompare(b.id),
-      )
+      this.messages = Array.from(byId.values()).sort(compareMessages)
       this.liveMessageSeq++
       void this.markActiveChatRead()
     } catch {

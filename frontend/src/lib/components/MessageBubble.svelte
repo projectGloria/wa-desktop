@@ -317,7 +317,7 @@
                 loading="lazy"
                 decoding="async"
                 onerror={() => {
-                  if (!quoteThumbFallback && message.replyToType !== 'sticker') {
+                  if (!quoteThumbFallback && message.replyToHasThumb && message.replyToType !== 'sticker') {
                     quoteThumbFallback = true
                   } else {
                     quoteThumbBroken = true
@@ -550,7 +550,8 @@
 
   .emoji-bar {
     position: absolute;
-    bottom: 28px;
+    bottom: 100%;
+    margin-bottom: 4px;
     display: flex;
     align-items: center;
     gap: 2px;
@@ -586,7 +587,8 @@
 
   .mini-menu {
     position: absolute;
-    bottom: 28px;
+    bottom: 100%;
+    margin-bottom: 4px;
     min-width: 148px;
     padding: 4px;
     border-radius: 8px;
@@ -604,6 +606,16 @@
 
   .mini-menu.left {
     left: 0;
+  }
+
+  .emoji-bar::after,
+  .mini-menu::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 100%;
+    height: 8px;
   }
 
   .mini-menu button {

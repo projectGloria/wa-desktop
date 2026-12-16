@@ -233,6 +233,11 @@ DELETE FROM reactions WHERE chat_id = ? AND message_id = ?;
 		return fmt.Errorf("clear deleted message reactions: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
+DELETE FROM message_receipts WHERE chat_id = ? AND message_id = ?;
+`, chatID, messageID); err != nil {
+		return fmt.Errorf("clear deleted message receipts: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
 UPDATE chats SET last_message_preview = 'This message was deleted'
 WHERE id = ? AND last_message_id = ?;
 `, chatID, messageID); err != nil {
@@ -260,6 +265,9 @@ func (s *Store) DeleteMessageForMe(ctx context.Context, chatID, messageID string
 	if _, err := tx.ExecContext(ctx, `DELETE FROM reactions WHERE chat_id = ? AND message_id = ?;`, chatID, messageID); err != nil {
 		return fmt.Errorf("delete message reactions: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM message_receipts WHERE chat_id = ? AND message_id = ?;`, chatID, messageID); err != nil {
+		return fmt.Errorf("delete message receipts: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM media WHERE chat_id = ? AND message_id = ?;`, chatID, messageID); err != nil {
 		return fmt.Errorf("delete message media: %w", err)
 	}
@@ -279,7 +287,7 @@ func (s *Store) DeleteMessageForMe(ctx context.Context, chatID, messageID string
 SELECT id, body, msg_type, timestamp, deleted
 FROM messages
 WHERE chat_id = ?
-ORDER BY timestamp DESC, id DESC
+ORDER BY timestamp DESC, rowid DESC, id DESC
 LIMIT 1;
 `, chatID).Scan(&lastID, &lastBody, &lastType, &lastTS, &deleted)
 	if err == sql.ErrNoRows {
@@ -296,7 +304,7 @@ UPDATE chats SET last_message_id = '', last_message_preview = '', last_message_t
 		if deleted != 0 {
 			preview = "This message was deleted"
 		} else if preview == "" && lastType != "" && lastType != "text" {
-			preview = "[" + lastType + "]"
+			preview = formatMediaPreviewLabel(lastType)
 		}
 		_, err = tx.ExecContext(ctx, `
 UPDATE chats
@@ -664,7 +672,7 @@ func (s *Store) ListChatMedia(ctx context.Context, chatID, kind string, limit in
 
 	rows, err := s.db.QueryContext(ctx, `
 SELECT
-	m.id, m.chat_id, m.sender_jid,
+	m.id, m.rowid, m.chat_id, m.sender_jid,
 	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
 	m.from_me, m.timestamp, m.msg_type, m.body,
 	m.reply_to_id, m.reply_to_sender, m.reply_to_preview,
@@ -696,4 +704,21 @@ LIMIT ?;
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+func formatMediaPreviewLabel(msgType string) string {
+	switch msgType {
+	case "image":
+		return "[Photo]"
+	case "video":
+		return "[Video]"
+	case "audio":
+		return "[Voice message]"
+	case "document":
+		return "[Document]"
+	case "sticker":
+		return "[Sticker]"
+	default:
+		return "[" + msgType + "]"
+	}
 }

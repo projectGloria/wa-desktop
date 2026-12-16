@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -42,6 +43,30 @@ WHERE c.hidden = 0
 ORDER BY c.pinned DESC, c.last_message_ts DESC, c.id DESC
 LIMIT ?;
 `, limit)
+	} else if beforeID == "" {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT
+	c.id,
+	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(c.name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), c.id) AS display_name,
+	c.is_group,
+	c.unread_count,
+	c.last_message_id,
+	c.last_message_preview,
+	c.last_message_ts,
+	c.archived,
+	c.pinned,
+	c.mute_until,
+	c.hidden,
+	COALESCE(lo.custom_name, ''),
+	CASE WHEN COALESCE(lo.avatar_path, '') != '' THEN 1 ELSE 0 END
+FROM chats c
+LEFT JOIN contacts ct ON ct.jid = c.id
+LEFT JOIN local_overrides lo ON lo.jid = c.id
+WHERE c.hidden = 0
+  AND (c.pinned, c.last_message_ts) < (0, ?)
+ORDER BY c.pinned DESC, c.last_message_ts DESC, c.id DESC
+LIMIT ?;
+`, beforeTS, limit)
 	} else {
 		rows, err = s.db.QueryContext(ctx, `
 SELECT
@@ -122,7 +147,7 @@ func (s *Store) ListMessages(ctx context.Context, chatID string, beforeTS int64,
 	if beforeTS <= 0 {
 		rows, err = s.db.QueryContext(ctx, `
 SELECT
-	m.id, m.chat_id, m.sender_jid,
+	m.id, m.rowid, m.chat_id, m.sender_jid,
 	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
 	m.from_me, m.timestamp, m.msg_type, m.body,
 	m.reply_to_id, m.reply_to_sender,
@@ -140,13 +165,20 @@ LEFT JOIN media md ON md.chat_id = m.chat_id AND md.message_id = m.id
 LEFT JOIN messages rm ON rm.chat_id = m.chat_id AND rm.id = m.reply_to_id
 LEFT JOIN media rmd ON rmd.chat_id = m.chat_id AND rmd.message_id = m.reply_to_id
 WHERE m.chat_id = ?
-ORDER BY m.timestamp DESC, m.id DESC
+ORDER BY m.timestamp DESC, m.rowid DESC, m.id DESC
 LIMIT ?;
 `, chatID, limit)
 	} else {
+		var cursorSeq int64 = math.MaxInt64
+		if beforeID != "" {
+			var seq int64
+			if qErr := s.db.QueryRowContext(ctx, `SELECT rowid FROM messages WHERE chat_id = ? AND id = ?;`, chatID, beforeID).Scan(&seq); qErr == nil {
+				cursorSeq = seq
+			}
+		}
 		rows, err = s.db.QueryContext(ctx, `
 SELECT
-	m.id, m.chat_id, m.sender_jid,
+	m.id, m.rowid, m.chat_id, m.sender_jid,
 	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
 	m.from_me, m.timestamp, m.msg_type, m.body,
 	m.reply_to_id, m.reply_to_sender,
@@ -164,10 +196,10 @@ LEFT JOIN media md ON md.chat_id = m.chat_id AND md.message_id = m.id
 LEFT JOIN messages rm ON rm.chat_id = m.chat_id AND rm.id = m.reply_to_id
 LEFT JOIN media rmd ON rmd.chat_id = m.chat_id AND rmd.message_id = m.reply_to_id
 WHERE m.chat_id = ?
-  AND ((m.timestamp < ?) OR (m.timestamp = ? AND m.id < ?))
-ORDER BY m.timestamp DESC, m.id DESC
+  AND ((m.timestamp < ?) OR (m.timestamp = ? AND (m.rowid < ? OR (m.rowid = ? AND m.id < ?))))
+ORDER BY m.timestamp DESC, m.rowid DESC, m.id DESC
 LIMIT ?;
-`, chatID, beforeTS, beforeTS, beforeID, limit)
+`, chatID, beforeTS, beforeTS, cursorSeq, cursorSeq, beforeID, limit)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("list messages: %w", err)
@@ -200,7 +232,7 @@ LIMIT ?;
 func (s *Store) GetMessage(ctx context.Context, chatID, msgID string) (*Message, error) {
 	row := s.db.QueryRowContext(ctx, `
 SELECT
-	m.id, m.chat_id, m.sender_jid,
+	m.id, m.rowid, m.chat_id, m.sender_jid,
 	COALESCE(NULLIF(lo.custom_name, ''), NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), '') AS sender_name,
 	m.from_me, m.timestamp, m.msg_type, m.body,
 	m.reply_to_id, m.reply_to_sender,
@@ -259,7 +291,7 @@ func scanMessageWithMedia(sc rowScanner) (Message, error) {
 		mdThumb      sql.NullString
 	)
 	if err := sc.Scan(
-		&m.ID, &m.ChatID, &m.SenderJID, &m.SenderName,
+		&m.ID, &m.Seq, &m.ChatID, &m.SenderJID, &m.SenderName,
 		&fromMe, &m.Timestamp, &m.Type, &m.Body,
 		&m.ReplyToID, &m.ReplyToSender, &m.ReplyToPreview,
 		&m.ReplyToType, &replyHasThmb, &m.ReplyToMediaStatus,

@@ -25,6 +25,7 @@ class ConnectionStore {
 
   private statsTimer: ReturnType<typeof setTimeout> | null = null
   private statusRevision = 0
+  private qrRevision = 0
   private statsInFlight = false
 
   init(): () => void {
@@ -40,6 +41,7 @@ class ConnectionStore {
       }
     })
     const offQR = onQREvent((next) => {
+      this.qrRevision++
       this.qr = next
     })
     const offMsg = onMessageEvent(() => {
@@ -79,12 +81,13 @@ class ConnectionStore {
   private async hydrate(): Promise<void> {
     try {
       const revision = this.statusRevision
+      const qrRev = this.qrRevision
       const [status, qr] = await Promise.all([
         getConnectionStatus(),
         getCurrentQR(),
       ])
       if (revision === this.statusRevision) this.status = status
-      this.qr = qr
+      if (qrRev === this.qrRevision) this.qr = qr
       await this.refreshStats()
     } catch (err) {
       this.actionError = err instanceof Error ? err.message : String(err)
@@ -106,6 +109,7 @@ class ConnectionStore {
   async requestNewQR(): Promise<void> {
     this.busy = true
     this.actionError = null
+    this.qrRevision++
     this.qr = { event: 'idle' }
     try {
       await apiRequestNewQR()

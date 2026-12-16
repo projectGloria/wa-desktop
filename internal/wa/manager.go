@@ -73,11 +73,12 @@ type Callbacks struct {
 // Manager owns the whatsmeow client and its SQLite session store.
 type Manager struct {
 	favoriteRefreshMu sync.Mutex
-	favoriteWaiters   map[string]chan *waE2E.StickerMessage
+	favoriteWaiters   map[string][]chan *waE2E.StickerMessage
 	favoriteSyncMu    sync.Mutex
 	favoritesSynced   *whatsmeow.Client
-	contactSyncMu     sync.Mutex
-	mu                sync.Mutex
+	contactSyncMu      sync.Mutex
+	chatSettingsSyncMu sync.Mutex
+	mu                 sync.Mutex
 	statusMu          sync.Mutex
 	offlineComplete   bool
 	historyPending    int
@@ -202,8 +203,11 @@ func (m *Manager) initClient(ctx context.Context) error {
 	cli.SetMediaHTTPClient(&http.Client{Transport: progressTransport{http.DefaultTransport.(*http.Transport).Clone()}})
 	cli.ManualHistorySyncDownload = true
 	cli.EmitAppStateEventsOnFullSync = true
-	cli.BackgroundEventCtx = ctx
-	cli.AddEventHandler(m.handleEvent)
+	sessionCtx := m.getSessionCtx()
+	cli.BackgroundEventCtx = sessionCtx
+	cli.AddEventHandler(func(evt any) {
+		m.handleEvent(cli, evt)
+	})
 
 	m.mu.Lock()
 	if m.closed {
@@ -213,13 +217,19 @@ func (m *Manager) initClient(ctx context.Context) error {
 	if m.cancelHistory != nil {
 		m.cancelHistory()
 	}
-	m.historyCtx, m.cancelHistory = context.WithCancel(ctx)
+	m.historyCtx, m.cancelHistory = context.WithCancel(sessionCtx)
 	m.client = cli
 	m.mu.Unlock()
 	return nil
 }
 
-func (m *Manager) handleEvent(evt any) {
+func (m *Manager) handleEvent(cli *whatsmeow.Client, evt any) {
+	m.mu.Lock()
+	current := m.client
+	m.mu.Unlock()
+	if current != cli {
+		return
+	}
 	switch e := evt.(type) {
 	case *events.AppState:
 		if err := m.applyFavoriteAction(context.Background(), e); err != nil {
@@ -250,7 +260,7 @@ func (m *Manager) handleEvent(evt any) {
 	case *events.Disconnected:
 		m.mu.Lock()
 		closed := m.closed
-		loggedIn := m.client != nil && m.client.Store.ID != nil
+		loggedIn := m.client != nil && m.client.Store != nil && m.client.Store.ID != nil
 		phone, pushName := m.currentIdentityLocked()
 		m.mu.Unlock()
 		if !closed && loggedIn {
@@ -378,7 +388,7 @@ func (m *Manager) handleEvent(evt any) {
 // Reconnect attempts to reconnect an existing logged-in session.
 func (m *Manager) Reconnect() error {
 	m.mu.Lock()
-	if m.closed || m.client == nil || m.client.Store.ID == nil {
+	if m.closed || m.client == nil || m.client.Store == nil || m.client.Store.ID == nil {
 		m.mu.Unlock()
 		return errors.New("no active session to reconnect")
 	}

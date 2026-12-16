@@ -21,13 +21,14 @@
   $effect(() => {
     if (open) {
       untrack(() => {
+        settingsStore.error = null
         void settingsStore.refreshCacheStats()
       })
     }
   })
 
   function handleKeydown(e: KeyboardEvent): void {
-    if (open && e.key === 'Escape') {
+    if (!e.defaultPrevented && open && e.key === 'Escape') {
       e.preventDefault()
       onClose()
     }
@@ -165,7 +166,13 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 60;
+    z-index: 120;
+  }
+
+  .setting-error {
+    color: var(--danger);
+    font-size: 12px;
+    margin: 0 0 10px;
   }
 
   .modal {

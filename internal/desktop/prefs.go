@@ -75,7 +75,7 @@ func LoadPrefsStore(path string) (*PrefsStore, error) {
 		return ps, fmt.Errorf("read prefs %s: %w", path, err)
 	}
 
-	var loaded Prefs
+	loaded := DefaultPrefs()
 	if err := json.Unmarshal(raw, &loaded); err != nil {
 		return ps, fmt.Errorf("parse prefs %s: %w", path, err)
 	}
@@ -98,9 +98,11 @@ func (s *PrefsStore) Update(fn func(*Prefs)) error {
 	next := s.prefs
 	fn(&next)
 	next = sanitizePrefs(next)
+	if err := s.save(next); err != nil {
+		return err
+	}
 	s.prefs = next
-
-	return s.save(next)
+	return nil
 }
 
 func (s *PrefsStore) save(p Prefs) error {

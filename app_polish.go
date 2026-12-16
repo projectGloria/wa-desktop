@@ -118,7 +118,7 @@ func (a *App) SetChatArchive(chatID string, archived bool) error {
 	if err := mgr.SetChatArchive(a.ctx, chatID, archived); err != nil {
 		return err
 	}
-	go a.refreshTrayUnread()
+	a.scheduleTrayUnread()
 	return nil
 }
 

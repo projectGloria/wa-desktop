@@ -28,7 +28,7 @@ func (m *Manager) buildHandler() http.Handler {
 }
 
 func (m *Manager) handleLinkThumb(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -47,17 +47,28 @@ func (m *Manager) handleLinkThumb(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	serveDiskFile(w, r, lp.ImagePath, "image/jpeg", "public, max-age=86400")
+	mimeType := "image/jpeg"
+	if f, fErr := os.Open(lp.ImagePath); fErr == nil {
+		var hdr [512]byte
+		n, _ := f.Read(hdr[:])
+		_ = f.Close()
+		if n > 0 {
+			if sniffed := http.DetectContentType(hdr[:n]); strings.HasPrefix(sniffed, "image/") {
+				mimeType = sniffed
+			}
+		}
+	}
+	serveDiskFile(w, r, lp.ImagePath, mimeType, "public, max-age=86400")
 }
 
 func (m *Manager) handleThumb(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	chatID := r.URL.Query().Get("chat")
 	msgID := r.URL.Query().Get("id")
-	if chatID == "" || msgID == "" {
+	if chatID == "" || msgID == "" || m.store == nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -71,13 +82,13 @@ func (m *Manager) handleThumb(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) handleFile(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	chatID := r.URL.Query().Get("chat")
 	msgID := r.URL.Query().Get("id")
-	if chatID == "" || msgID == "" {
+	if chatID == "" || msgID == "" || m.store == nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -89,7 +100,8 @@ func (m *Manager) handleFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	path := item.Record.Path
-	if item.Record.Status != "ready" || path == "" {
+	_, statErr := os.Stat(path)
+	if item.Record.Status != "ready" || path == "" || statErr != nil {
 		if r.URL.Query().Get("auto") == "1" {
 			path, err = m.EnsureDownloaded(r.Context(), chatID, msgID)
 			if err != nil {
@@ -131,7 +143,7 @@ var safeInlineMimes = map[string]bool{
 }
 
 func (m *Manager) handleAvatar(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -208,7 +220,12 @@ func (m *Manager) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = file.Close() }()
 
-	tmpFile, err := os.CreateTemp("", "wa-upload-*"+filepath.Ext(header.Filename))
+	baseName := filepath.Base(header.Filename)
+	if baseName == "." || baseName == ".." || baseName == "/" || baseName == `\` {
+		baseName = "upload"
+	}
+	ext := sanitizeUploadExt(filepath.Ext(baseName))
+	tmpFile, err := os.CreateTemp("", "wa-upload-*"+ext)
 	if err != nil {
 		http.Error(w, "create temp upload: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -230,7 +247,7 @@ func (m *Manager) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if r.FormValue("kind") == "voice" {
 		msg, err = backend.SendVoice(r.Context(), chatID, tmpPath, replyToID)
 	} else {
-		msg, err = backend.SendMediaFile(r.Context(), chatID, tmpPath, header.Filename, caption, replyToID)
+		msg, err = backend.SendMediaFile(r.Context(), chatID, tmpPath, baseName, caption, replyToID)
 	}
 	if err != nil {
 		log.Printf("media: upload send failed: %v", err)
@@ -261,4 +278,17 @@ func serveDiskFile(w http.ResponseWriter, r *http.Request, path, contentType, ca
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	http.ServeContent(w, r, filepath.Base(path), info.ModTime(), f)
+}
+
+func sanitizeUploadExt(ext string) string {
+	if len(ext) < 2 || len(ext) > 10 || ext[0] != '.' {
+		return ""
+	}
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			return ""
+		}
+	}
+	return strings.ToLower(ext)
 }

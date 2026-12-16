@@ -109,8 +109,10 @@
 
   async function handleLogout(): Promise<void> {
     confirmLogout = false
-    chatsStore.reset()
     await connection.logout()
+    if (connection.actionError) {
+      chatsStore.showToast(connection.actionError, true)
+    }
   }
 </script>
 

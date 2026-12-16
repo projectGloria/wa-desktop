@@ -77,7 +77,7 @@ func (m *Manager) RequestNewQR(ctx context.Context) error {
 	return m.startQRFlow(ctx)
 }
 
-func (m *Manager) startQRFlow(parentCtx context.Context) error {
+func (m *Manager) startQRFlow(_ context.Context) error {
 	m.mu.Lock()
 	if m.closed || m.client == nil {
 		m.mu.Unlock()
@@ -86,7 +86,7 @@ func (m *Manager) startQRFlow(parentCtx context.Context) error {
 	if m.qrCancel != nil {
 		m.qrCancel()
 	}
-	qrCtx, cancel := context.WithCancel(parentCtx)
+	qrCtx, cancel := context.WithCancel(m.getSessionCtx())
 	m.qrCancel = cancel
 	cli := m.client
 	m.mu.Unlock()
@@ -95,6 +95,7 @@ func (m *Manager) startQRFlow(parentCtx context.Context) error {
 	if err != nil {
 		cancel()
 		if errors.Is(err, whatsmeow.ErrQRStoreContainsID) {
+			m.setStatus(Status{State: StateConnecting})
 			return cli.Connect()
 		}
 		m.setQR(QREvent{Event: "error", Error: err.Error()})

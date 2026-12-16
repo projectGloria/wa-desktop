@@ -1,9 +1,13 @@
+<script module lang="ts">
+  import type { store } from '../../../wailsjs/go/models'
+
+  const MAX_LINK_PREVIEW_CACHE = 200
+  const previewCache = new Map<string, store.LinkPreview>()
+</script>
+
 <script lang="ts">
   import { untrack } from 'svelte'
-  import type { store } from '../../../wailsjs/go/models'
   import { fetchLinkPreview, linkThumbUrl, openExternalURL } from '../api/wa'
-
-  const previewCache = new Map<string, store.LinkPreview>()
 
   interface Props {
     url: string
@@ -44,6 +48,10 @@
         try {
           const res = await fetchLinkPreview(target)
           if (res && url === target) {
+            if (!previewCache.has(target) && previewCache.size >= MAX_LINK_PREVIEW_CACHE) {
+              const oldestKey = previewCache.keys().next().value
+              if (oldestKey !== undefined) previewCache.delete(oldestKey)
+            }
             previewCache.set(target, res)
             preview = res
             onLoaded?.()

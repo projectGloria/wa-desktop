@@ -65,20 +65,29 @@ type Manager struct {
 	customAvatarDir string
 	maxBytes        int64
 
-	store   *store.Store
-	backend Backend
-	onEvent func(MediaEvent)
-	httpCli *http.Client
-	handler http.Handler
+	store       *store.Store
+	backend     Backend
+	onEvent     func(MediaEvent)
+	httpCli     *http.Client
+	linkHTTPCli *http.Client
+	handler     http.Handler
 
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
 
-	mu        sync.Mutex
-	evictMu   sync.Mutex
-	inFlight  map[string]*inFlightCall
-	avatarNeg map[string]time.Time
-	avatarSem chan struct{}
+	mu           sync.Mutex
+	evictMu      sync.Mutex
+	inFlight     map[string]*inFlightCall
+	linkInFlight map[string]*linkInFlightCall
+	avatarNeg    map[string]time.Time
+	avatarSem    chan struct{}
+	evictTrigger chan struct{}
+}
+
+type linkInFlightCall struct {
+	done chan struct{}
+	lp   *store.LinkPreview
+	err  error
 }
 
 type inFlightCall struct {
@@ -112,13 +121,17 @@ func NewManager(baseDir string, st *store.Store, maxBytes int64, onEvent func(Me
 		store:           st,
 		onEvent:         onEvent,
 		httpCli:         &http.Client{Timeout: 15 * time.Second},
+		linkHTTPCli:     safeLinkHTTPClient(),
 		lifeCtx:         lifeCtx,
 		lifeCancel:      lifeCancel,
 		inFlight:        make(map[string]*inFlightCall),
+		linkInFlight:    make(map[string]*linkInFlightCall),
 		avatarNeg:       make(map[string]time.Time),
 		avatarSem:       make(chan struct{}, maxAvatarConcurrency),
+		evictTrigger:    make(chan struct{}, 1),
 	}
 	m.handler = m.buildHandler()
+	go m.evictLoop()
 	return m, nil
 }
 
@@ -126,6 +139,33 @@ func NewManager(baseDir string, st *store.Store, maxBytes int64, onEvent func(Me
 func (m *Manager) Close() {
 	if m.lifeCancel != nil {
 		m.lifeCancel()
+	}
+	if m.httpCli != nil {
+		m.httpCli.CloseIdleConnections()
+	}
+	if m.linkHTTPCli != nil {
+		m.linkHTTPCli.CloseIdleConnections()
+	}
+}
+
+func (m *Manager) triggerEvict() {
+	if m.evictTrigger == nil {
+		return
+	}
+	select {
+	case m.evictTrigger <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) evictLoop() {
+	for {
+		select {
+		case <-m.lifeCtx.Done():
+			return
+		case <-m.evictTrigger:
+			m.evictIfNeeded()
+		}
 	}
 }
 
@@ -201,7 +241,7 @@ func (m *Manager) StoreLocalFile(chatID, msgID, srcPath, mimeType string) (strin
 		_ = os.Remove(tmp)
 		return "", 0, fmt.Errorf("commit cached file: %w", err)
 	}
-	go m.evictIfNeeded()
+	m.triggerEvict()
 	return dst, n, nil
 }
 
@@ -255,7 +295,7 @@ func (m *Manager) EnsureDownloaded(ctx context.Context, chatID, msgID string) (s
 		m.mu.Unlock()
 
 		if dlErr == nil {
-			go m.evictIfNeeded()
+			m.triggerEvict()
 		}
 	}()
 
@@ -308,16 +348,20 @@ func (m *Manager) downloadOnce(ctx context.Context, item *store.MediaWithType) (
 	if statErr == nil && info != nil {
 		size = info.Size()
 	}
-	if err := m.store.UpdateMediaState(ctx, rec.ChatID, rec.MessageID, dst, size, "ready"); err != nil {
+	dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := m.store.UpdateMediaState(dbCtx, rec.ChatID, rec.MessageID, dst, size, "ready"); err != nil {
 		log.Printf("media: update ready state failed: %v", err)
 	}
+	dbCancel()
 	m.emit(MediaEvent{ChatID: rec.ChatID, MessageID: rec.MessageID, Status: "ready"})
 	return dst, nil
 }
 
-func (m *Manager) failDownload(ctx context.Context, rec store.MediaRecord, err error) error {
+func (m *Manager) failDownload(_ context.Context, rec store.MediaRecord, err error) error {
 	log.Printf("media: download failed (chat=%s id=%s): %v", rec.ChatID, rec.MessageID, err)
-	_ = m.store.UpdateMediaState(ctx, rec.ChatID, rec.MessageID, "", 0, "error")
+	dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = m.store.UpdateMediaState(dbCtx, rec.ChatID, rec.MessageID, "", 0, "error")
+	dbCancel()
 	m.emit(MediaEvent{
 		ChatID:    rec.ChatID,
 		MessageID: rec.MessageID,
@@ -415,6 +459,13 @@ func (m *Manager) EnsureAvatarFull(ctx context.Context, jid string) (string, err
 		}
 	}
 
+	m.mu.Lock()
+	if negUntil, ok := m.avatarNeg[jid]; ok && time.Now().Before(negUntil) {
+		m.mu.Unlock()
+		return m.EnsureAvatar(ctx, jid)
+	}
+	m.mu.Unlock()
+
 	backend := m.getBackend()
 	fb, ok := backend.(fullAvatarBackend)
 	if !ok || fb == nil {
@@ -500,6 +551,7 @@ func (m *Manager) fetchAvatarURLToFile(
 			m.avatarNeg[jid] = time.Now().Add(avatarNegTTL)
 			m.mu.Unlock()
 		}
+		_ = os.Remove(dst)
 		return "", nil
 	}
 
@@ -518,6 +570,7 @@ func (m *Manager) fetchAvatarURLToFile(
 			m.avatarNeg[jid] = time.Now().Add(avatarNegTTL)
 			m.mu.Unlock()
 		}
+		_ = os.Remove(dst)
 		return "", nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -674,7 +727,7 @@ func (m *Manager) SetMaxBytes(maxBytes int64) {
 	m.mu.Lock()
 	m.maxBytes = maxBytes
 	m.mu.Unlock()
-	go m.evictIfNeeded()
+	m.triggerEvict()
 }
 
 func (m *Manager) currentMaxBytes() int64 {
@@ -760,15 +813,23 @@ func (m *Manager) Stats() CacheStats {
 	}
 }
 
-// Clear removes all cached media files, thumbnails, and avatars from disk.
+// Clear removes all cached media files and avatars from disk while preserving embedded thumbnails
+// and skipping active temporary files.
 func (m *Manager) Clear() error {
-	for _, dir := range []string{m.filesDir, m.thumbsDir, m.avatarDir} {
+	m.evictMu.Lock()
+	defer m.evictMu.Unlock()
+
+	for _, dir := range []string{m.filesDir, m.avatarDir} {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
 		}
 		for _, e := range entries {
-			_ = os.Remove(filepath.Join(dir, e.Name()))
+			name := e.Name()
+			if strings.HasPrefix(name, ".part-") || strings.HasPrefix(name, ".tmp-") {
+				continue
+			}
+			_ = os.Remove(filepath.Join(dir, name))
 		}
 	}
 	m.mu.Lock()
@@ -781,6 +842,9 @@ func (m *Manager) Clear() error {
 func (m *Manager) ClearCache(ctx context.Context) error {
 	if err := m.Clear(); err != nil {
 		return err
+	}
+	if m.store == nil {
+		return nil
 	}
 	records, err := m.store.ListReadyMediaLRU(ctx)
 	if err != nil {

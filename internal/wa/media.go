@@ -187,15 +187,30 @@ func (m *Manager) sendMedia(ctx context.Context, chatID, filePath, origName, cap
 		return store.Message{}, fmt.Errorf("stat file: %w", err)
 	}
 	const maxMediaSendBytes = 64 << 20
+	if info.Size() <= 0 {
+		return store.Message{}, errors.New("cannot send empty file")
+	}
 	if info.Size() > maxMediaSendBytes {
 		return store.Message{}, fmt.Errorf("file exceeds %d MB limit", maxMediaSendBytes>>20)
 	}
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return store.Message{}, fmt.Errorf("read file: %w", err)
-	}
-	if len(data) == 0 {
-		return store.Message{}, errors.New("cannot send empty file")
+	var data []byte
+	if prepared != nil && kind != "voice" {
+		f, fErr := os.Open(filePath)
+		if fErr != nil {
+			return store.Message{}, fmt.Errorf("open file: %w", fErr)
+		}
+		var buf [512]byte
+		n, rErr := f.Read(buf[:])
+		_ = f.Close()
+		if rErr != nil && rErr.Error() != "EOF" {
+			return store.Message{}, fmt.Errorf("read file header: %w", rErr)
+		}
+		data = buf[:n]
+	} else {
+		data, err = os.ReadFile(filePath)
+		if err != nil {
+			return store.Message{}, fmt.Errorf("read file: %w", err)
+		}
 	}
 
 	if origName == "" {
@@ -226,9 +241,9 @@ func (m *Manager) sendMedia(ctx context.Context, chatID, filePath, origName, cap
 	} else {
 		msgID = string(cli.GenerateMessageID())
 	}
-	now := time.Now().Unix()
-	selfJID := canonicalJID(*cli.Store.ID)
 	canonChat := canonicalJID(toJID)
+	now := m.nextOutgoingTS(ctx, canonChat)
+	selfJID := canonicalJID(*cli.Store.ID)
 
 	body := caption
 	if msgType == "document" && body == "" {
@@ -278,7 +293,7 @@ func (m *Manager) sendMedia(ctx context.Context, chatID, filePath, origName, cap
 		waMsg.StickerMessage.IsAnimated = proto.Bool(animated)
 	}
 	cachedPath := ""
-	fileSize := int64(len(data))
+	fileSize := info.Size()
 	if m.cb.StoreLocalFile != nil {
 		if p, n, cErr := m.cb.StoreLocalFile(canonChat, msgID, filePath, mimeType); cErr != nil {
 			log.Printf("wa: store local outgoing file failed (chat=%s id=%s): %v", canonChat, msgID, cErr)
@@ -365,10 +380,36 @@ func (m *Manager) sendMedia(ctx context.Context, chatID, filePath, origName, cap
 	return localMsg, nil
 }
 
+var commonExtMimes = map[string]string{
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".png":  "image/png",
+	".webp": "image/webp",
+	".gif":  "image/gif",
+	".mp4":  "video/mp4",
+	".webm": "video/webm",
+	".ogg":  "audio/ogg",
+	".mp3":  "audio/mpeg",
+	".pdf":  "application/pdf",
+}
+
 func detectMimeType(fileName string, data []byte) string {
 	if ext := strings.ToLower(filepath.Ext(fileName)); ext != "" {
+		if m, ok := commonExtMimes[ext]; ok {
+			return m
+		}
 		if byExt := mime.TypeByExtension(ext); byExt != "" {
-			return strings.TrimSpace(strings.Split(byExt, ";")[0])
+			norm := strings.ToLower(strings.TrimSpace(strings.Split(byExt, ";")[0]))
+			switch norm {
+			case "image/pjpeg":
+				return "image/jpeg"
+			case "image/x-png":
+				return "image/png"
+			case "", "application/octet-stream":
+				// Fall through to content sniffing
+			default:
+				return norm
+			}
 		}
 	}
 	detected := http.DetectContentType(data)

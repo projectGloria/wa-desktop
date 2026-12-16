@@ -375,6 +375,11 @@ func (m *Manager) ResolveMentionText(ctx context.Context, text string) string {
 
 // ResolveJIDName resolves a JID's best display name using local overrides, contacts, and LID->PN mappings.
 func (m *Manager) ResolveJIDName(ctx context.Context, jid string) string {
+	if m.cache != nil && jid != "" {
+		if name, err := m.cache.ResolveDisplayName(ctx, jid); err == nil && name != "" {
+			return name
+		}
+	}
 	digits := jid
 	if at := strings.IndexByte(jid, '@'); at > 0 {
 		digits = jid[:at]
@@ -495,14 +500,22 @@ func (m *Manager) SendReaction(ctx context.Context, chatID, targetMsgID, targetS
 	}
 
 	rxnMsg := cli.BuildReaction(chatJID, senderJID, types.MessageID(targetMsgID), emoji)
-	if _, err := cli.SendMessage(ctx, chatJID, rxnMsg); err != nil {
+	resp, err := cli.SendMessage(ctx, chatJID, rxnMsg)
+	if err != nil {
 		return fmt.Errorf("send reaction: %w", err)
 	}
 
 	selfJID := canonicalJID(*cli.Store.ID)
 	canonChat := canonicalJID(chatJID)
 	if m.cache != nil {
-		if err := m.cache.UpsertReaction(ctx, canonChat, targetMsgID, selfJID, emoji, time.Now().Unix()); err != nil {
+		var ts int64
+		if strings.TrimSpace(emoji) != "" {
+			ts = resp.Timestamp.Unix()
+			if ts <= 0 {
+				ts = time.Now().Unix()
+			}
+		}
+		if err := m.cache.UpsertReaction(ctx, canonChat, targetMsgID, selfJID, emoji, ts); err != nil {
 			log.Printf("wa: persist sent reaction failed: %v", err)
 		}
 	}
@@ -749,6 +762,8 @@ func (m *Manager) syncChatSettingsFromStore(cli *whatsmeow.Client, fetchRemote b
 	if cli == nil || cli.Store == nil || cli.Store.ChatSettings == nil || m.cache == nil {
 		return
 	}
+	m.chatSettingsSyncMu.Lock()
+	defer m.chatSettingsSyncMu.Unlock()
 	ctx, cancel := context.WithTimeout(m.getSessionCtx(), 25*time.Second)
 	defer cancel()
 
@@ -840,8 +855,12 @@ func (m *Manager) handleReactionMessage(ctx context.Context, evt *events.Message
 	m.mu.Lock()
 	cli := m.client
 	m.mu.Unlock()
+	altChat := evt.Info.SenderAlt
+	if evt.Info.IsFromMe {
+		altChat = evt.Info.RecipientAlt
+	}
 	chatID := canonicalJID(evt.Info.Chat)
-	for _, cand := range m.chatIDCandidates(ctx, cli, evt.Info.Chat) {
+	for _, cand := range m.chatIDCandidatesWithAlt(ctx, cli, evt.Info.Chat, altChat) {
 		if msg, gErr := m.cache.GetMessage(ctx, cand, targetID); gErr == nil && msg != nil {
 			chatID = cand
 			break
@@ -885,7 +904,11 @@ func (m *Manager) handleRevokeMessage(ctx context.Context, evt *events.Message, 
 	m.mu.Lock()
 	cli := m.client
 	m.mu.Unlock()
-	for _, chatID := range m.chatIDCandidates(ctx, cli, evt.Info.Chat) {
+	altChat := evt.Info.SenderAlt
+	if evt.Info.IsFromMe {
+		altChat = evt.Info.RecipientAlt
+	}
+	for _, chatID := range m.chatIDCandidatesWithAlt(ctx, cli, evt.Info.Chat, altChat) {
 		if err := m.cache.MarkMessageDeleted(ctx, chatID, targetID); err != nil {
 			log.Printf("wa: mark incoming revoke failed (chat=%s): %v", chatID, err)
 			continue
@@ -979,14 +1002,15 @@ func (m *Manager) ForwardMessage(ctx context.Context, fromChatID, messageID stri
 			return errors.New("cannot forward empty message")
 		}
 		selfJID := canonicalJID(*cli.Store.ID)
+		waMsg := m.buildOutgoingTextMessage(ctx, text, fwdCtx)
 		for _, targetID := range toChatIDs {
 			toJID, pErr := types.ParseJID(targetID)
 			if pErr != nil {
 				return fmt.Errorf("invalid target chat %q: %w", targetID, pErr)
 			}
 			msgID := string(cli.GenerateMessageID())
-			now := time.Now().Unix()
 			canonChat := canonicalJID(toJID)
+			now := m.nextOutgoingTS(ctx, canonChat)
 			localMsg := store.Message{
 				ID:        msgID,
 				ChatID:    canonChat,
@@ -1004,7 +1028,6 @@ func (m *Manager) ForwardMessage(ctx context.Context, fromChatID, messageID stri
 				m.cb.OnMessage(MessageEvent{ChatID: canonChat, MessageID: msgID})
 			}
 
-			waMsg := m.buildOutgoingTextMessage(ctx, text, fwdCtx)
 			resp, sErr := cli.SendMessage(ctx, toJID, waMsg, whatsmeow.SendRequestExtra{ID: types.MessageID(msgID)})
 			updCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			if sErr != nil {
@@ -1115,9 +1138,19 @@ func (m *Manager) GetContactInfo(ctx context.Context, chatID string) (*ContactIn
 		candSet[c] = true
 	}
 
+	queryJID := parsed
+	if parsed.Server == types.HiddenUserServer {
+		if pn := alternateChatJID(ctx, cli, parsed); !pn.IsEmpty() && pn.Server == types.DefaultUserServer {
+			queryJID = pn
+		}
+	}
 	uCtx, uCancel := context.WithTimeout(ctx, 6*time.Second)
-	if users, uErr := cli.GetUserInfo(uCtx, []types.JID{parsed}); uErr == nil {
-		if ui, ok := users[parsed]; ok {
+	if users, uErr := cli.GetUserInfo(uCtx, []types.JID{queryJID}); uErr == nil {
+		ui, ok := users[queryJID]
+		if !ok && queryJID != parsed {
+			ui, ok = users[parsed]
+		}
+		if ok {
 			info.About = strings.TrimSpace(ui.Status)
 			if ui.VerifiedName != nil && ui.VerifiedName.Details != nil {
 				info.VerifiedName = ui.VerifiedName.Details.GetVerifiedName()

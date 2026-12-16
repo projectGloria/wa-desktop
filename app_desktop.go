@@ -36,8 +36,8 @@ func (a *App) domReady(ctx context.Context) {
 }
 
 func (a *App) beforeClose(ctx context.Context) (prevent bool) {
-	a.saveWindowGeometry()
 	if a.quitting.Load() {
+		a.saveWindowGeometry()
 		return false
 	}
 	a.HideWindow()
@@ -311,7 +311,7 @@ func (a *App) refreshTrayUnread() {
 }
 
 func (a *App) maybeNotify(evt wa.MessageEvent) {
-	if a.ctx == nil || !a.notifReady.Load() {
+	if !a.notifReady.Load() {
 		return
 	}
 	if a.prefs != nil && !a.prefs.Get().NotificationsEnabled {
@@ -320,12 +320,14 @@ func (a *App) maybeNotify(evt wa.MessageEvent) {
 
 	a.mu.Lock()
 	st := a.cache
+	ctx := a.ctx
+	shuttingDown := a.shuttingDown
 	a.mu.Unlock()
-	if st == nil {
+	if st == nil || ctx == nil || shuttingDown {
 		return
 	}
 
-	msg, err := st.GetMessage(a.ctx, evt.ChatID, evt.MessageID)
+	msg, err := st.GetMessage(ctx, evt.ChatID, evt.MessageID)
 	if err != nil || msg == nil || msg.FromMe || msg.Deleted {
 		return
 	}
@@ -337,7 +339,7 @@ func (a *App) maybeNotify(evt wa.MessageEvent) {
 		return
 	}
 
-	chat, err := st.GetChat(a.ctx, evt.ChatID)
+	chat, err := st.GetChat(ctx, evt.ChatID)
 	if err != nil {
 		log.Printf("desktop: lookup chat for notification: %v", err)
 	}
@@ -357,7 +359,7 @@ func (a *App) maybeNotify(evt wa.MessageEvent) {
 		preview = msg.SenderName + ": " + preview
 	}
 
-	if err := runtime.SendNotification(a.ctx, runtime.NotificationOptions{
+	if err := runtime.SendNotification(ctx, runtime.NotificationOptions{
 		ID:    evt.MessageID,
 		Title: title,
 		Body:  truncateRunes(preview, 140),

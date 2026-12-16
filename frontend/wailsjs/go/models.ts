@@ -178,6 +178,7 @@ export namespace store {
 	}
 	export class Message {
 	    id: string;
+	    seq?: number;
 	    chatId: string;
 	    senderJid: string;
 	    senderName?: string;
@@ -206,6 +207,7 @@ export namespace store {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
+	        this.seq = source["seq"];
 	        this.chatId = source["chatId"];
 	        this.senderJid = source["senderJid"];
 	        this.senderName = source["senderName"];

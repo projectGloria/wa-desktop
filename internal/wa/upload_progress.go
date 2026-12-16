@@ -28,7 +28,7 @@ func (b *progressBody) Read(p []byte) (int, error) {
 }
 
 func (t progressTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if report, ok := req.Context().Value(progressKey{}).(func(int64, int64)); ok && req.Method == http.MethodPost && req.ContentLength > 0 {
+	if report, ok := req.Context().Value(progressKey{}).(func(int64, int64)); ok && report != nil && req.Method == http.MethodPost && req.ContentLength > 0 {
 		req = req.Clone(req.Context())
 		req.Body = &progressBody{ReadCloser: req.Body, total: req.ContentLength, report: report}
 	}
@@ -48,12 +48,27 @@ func (m *Manager) PrepareMedia(ctx context.Context, file *os.File, name string, 
 	if cli == nil || !cli.IsConnected() {
 		return PreparedMedia{}, errors.New("not connected to WhatsApp")
 	}
+	info, err := file.Stat()
+	if err != nil {
+		return PreparedMedia{}, err
+	}
+	const maxMediaSendBytes = 64 << 20
+	if info.Size() <= 0 {
+		return PreparedMedia{}, errors.New("cannot send empty file")
+	}
+	if info.Size() > maxMediaSendBytes {
+		return PreparedMedia{}, errors.New("file exceeds 64 MB limit")
+	}
 	var prefix [512]byte
 	n, err := file.ReadAt(prefix[:], 0)
 	if err != nil && err != io.EOF {
 		return PreparedMedia{}, err
 	}
 	_, kind := classifyMedia(detectMimeType(name, prefix[:n]))
-	upload, err := cli.UploadReader(context.WithValue(ctx, progressKey{}, report), file, nil, kind)
+	uploadCtx := ctx
+	if report != nil {
+		uploadCtx = context.WithValue(ctx, progressKey{}, report)
+	}
+	upload, err := cli.UploadReader(uploadCtx, file, nil, kind)
 	return PreparedMedia{Upload: upload, MessageID: string(cli.GenerateMessageID())}, err
 }

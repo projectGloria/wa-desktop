@@ -8,7 +8,6 @@
     mediaFileUrl,
     mediaThumbUrl,
     openExternalURL,
-    openMediaFile,
   } from '../api/wa'
   import { chatsStore } from '../stores/chats.svelte'
   import { displayChatName, formatChatTimestamp } from '../utils/format'
@@ -33,8 +32,8 @@
   let tabSeq = 0
 
   $effect(() => {
-    const c = chat
-    if (!c) {
+    const chatId = chat?.id ?? null
+    if (!chatId) {
       info = null
       tabItems = []
       return
@@ -45,15 +44,15 @@
       activeTab = 'media'
       void (async () => {
         try {
-          const res = await getContactInfo(c.id)
-          if (seq === infoSeq && chat?.id === c.id) info = res
+          const res = await getContactInfo(chatId)
+          if (seq === infoSeq && chat?.id === chatId) info = res
         } catch {
           if (seq === infoSeq) info = null
         } finally {
           if (seq === infoSeq) loading = false
         }
       })()
-      void loadTab(c.id, 'media')
+      void loadTab(chatId, 'media')
     })
   })
 
@@ -80,11 +79,14 @@
     chat ? displayChatName(info?.displayName || chat.name, chat.id) : '',
   )
   let avatarVersion = $derived(chat ? (chatsStore.avatarVersions[chat.id] ?? 0) : 0)
+  let isMuted = $derived(
+    chat ? chat.muteUntil === -1 || chat.muteUntil > Math.floor(Date.now() / 1000) : false,
+  )
 </script>
 
 <svelte:window
   onkeydown={(e) => {
-    if (chat && e.key === 'Escape') {
+    if (!e.defaultPrevented && chat && e.key === 'Escape') {
       e.preventDefault()
       onClose()
     }
@@ -132,10 +134,10 @@
           <button
             type="button"
             class="qa-btn"
-            onclick={() => void chatsStore.setMute(chat, !(info?.isMuted ?? false), 0)}
+            onclick={() => void chatsStore.setMute(chat, !isMuted, 0)}
           >
-            <span class="qa-icon">{info?.isMuted ? '🔔' : '🔕'}</span>
-            <span>{info?.isMuted ? 'Unmute' : 'Mute'}</span>
+            <span class="qa-icon">{isMuted ? '🔔' : '🔕'}</span>
+            <span>{isMuted ? 'Unmute' : 'Mute'}</span>
           </button>
           <button type="button" class="qa-btn" onclick={onOpenCustomize}>
             <span class="qa-icon">✎</span>
@@ -190,16 +192,28 @@
         {:else if activeTab === 'media'}
           <div class="media-grid">
             {#each tabItems as item (item.id)}
+              {@const isVideo = item.type === 'video'}
               {@const thumb = item.media?.hasThumb
                 ? mediaThumbUrl(item.chatId, item.id)
-                : mediaFileUrl(item.chatId, item.id, true)}
+                : isVideo
+                  ? ''
+                  : mediaFileUrl(item.chatId, item.id, true)}
               <button
                 type="button"
                 class="media-tile"
-                onclick={() =>
-                  onPreviewLightbox(mediaFileUrl(item.chatId, item.id, true), item.body || '')}
+                onclick={() => {
+                  if (isVideo) {
+                    void chatsStore.openMedia(item.chatId, item.id)
+                  } else {
+                    onPreviewLightbox(mediaFileUrl(item.chatId, item.id, true), item.body || '')
+                  }
+                }}
               >
-                <img src={thumb} alt={item.body || item.type} loading="lazy" />
+                {#if thumb}
+                  <img src={thumb} alt={item.body || item.type} loading="lazy" />
+                {:else}
+                  <span class="video-tile-placeholder">▶ Video</span>
+                {/if}
               </button>
             {/each}
           </div>
@@ -209,7 +223,7 @@
               <button
                 type="button"
                 class="list-row"
-                onclick={() => void openMediaFile(item.chatId, item.id)}
+                onclick={() => void chatsStore.openMedia(item.chatId, item.id)}
               >
                 <span class="list-title">{item.media?.fileName || item.body || 'Document'}</span>
                 <span class="list-sub">{formatChatTimestamp(item.timestamp)}</span>
@@ -465,6 +479,18 @@
     height: 100%;
     object-fit: cover;
     display: block;
+  }
+
+  .video-tile-placeholder {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    background: var(--bg-panel);
   }
 
   .item-list {

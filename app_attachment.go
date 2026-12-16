@@ -57,7 +57,7 @@ func (a *App) handleAttachment(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Upload is still in progress", 409)
 			return
 		}
-		if d.ctx.Err() != nil || !a.attachments.CompareAndDelete(id, d) {
+		if !a.attachments.CompareAndDelete(id, d) || d.ctx.Err() != nil {
 			http.Error(w, "Attachment is no longer available", 410)
 			return
 		}
@@ -83,7 +83,7 @@ func (a *App) handleAttachment(w http.ResponseWriter, r *http.Request) {
 func (a *App) prepareAttachment(w http.ResponseWriter, r *http.Request, id string) {
 	name := filepath.Base(r.URL.Query().Get("name"))
 	chat := r.URL.Query().Get("chat")
-	if name == "." || chat == "" {
+	if name == "" || name == "." || name == ".." || name == "/" || name == `\` || chat == "" {
 		http.Error(w, "Missing attachment name or chat", 400)
 		return
 	}

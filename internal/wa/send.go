@@ -47,12 +47,13 @@ func (m *Manager) SendText(ctx context.Context, chatID, text, replyToID string) 
 	}
 
 	msgID := string(cli.GenerateMessageID())
-	now := time.Now().Unix()
+	canonChat := canonicalJID(toJID)
+	now := m.nextOutgoingTS(ctx, canonChat)
 	selfJID := canonicalJID(*cli.Store.ID)
 
 	localMsg := store.Message{
 		ID:        msgID,
-		ChatID:    canonicalJID(toJID),
+		ChatID:    canonChat,
 		SenderJID: selfJID,
 		FromMe:    true,
 		Timestamp: now,
@@ -65,7 +66,6 @@ func (m *Manager) SendText(ctx context.Context, chatID, text, replyToID string) 
 	if err != nil {
 		return store.Message{}, err
 	}
-	waMsg := m.buildOutgoingTextMessage(ctx, text, ctxInfo)
 
 	if m.cache != nil {
 		isGroup := toJID.Server == types.GroupServer
@@ -76,6 +76,8 @@ func (m *Manager) SendText(ctx context.Context, chatID, text, replyToID string) 
 	if m.cb.OnMessage != nil {
 		m.cb.OnMessage(MessageEvent{ChatID: localMsg.ChatID, MessageID: localMsg.ID})
 	}
+
+	waMsg := m.buildOutgoingTextMessage(ctx, text, ctxInfo)
 
 	resp, err := cli.SendMessage(ctx, toJID, waMsg, whatsmeow.SendRequestExtra{ID: types.MessageID(msgID)})
 	if err != nil {
@@ -95,19 +97,35 @@ func (m *Manager) SendText(ctx context.Context, chatID, text, replyToID string) 
 	}
 
 	serverTS := resp.Timestamp.Unix()
+	tsChanged := serverTS > 0 && serverTS != localMsg.Timestamp
 	if serverTS > 0 {
 		localMsg.Timestamp = serverTS
 	}
 	localMsg.Status = "sent"
 	if m.cache != nil {
-		if err := m.cache.UpdateMessageStatus(ctx, localMsg.ChatID, localMsg.ID, "sent", serverTS); err != nil {
+		updCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := m.cache.UpdateMessageStatus(updCtx, localMsg.ChatID, localMsg.ID, "sent", serverTS); err != nil {
 			log.Printf("wa: update sent message status failed: %v", err)
 		}
+		cancel()
+	}
+	if tsChanged && m.cb.OnMessage != nil {
+		m.cb.OnMessage(MessageEvent{ChatID: localMsg.ChatID, MessageID: localMsg.ID})
 	}
 	if m.cb.OnReceipt != nil {
 		m.cb.OnReceipt(ReceiptEvent{ChatID: localMsg.ChatID, MessageIDs: []string{localMsg.ID}, Status: "sent"})
 	}
 	return localMsg, nil
+}
+
+func (m *Manager) nextOutgoingTS(ctx context.Context, chatID string) int64 {
+	now := time.Now().Unix()
+	if m.cache != nil && chatID != "" {
+		if ch, err := m.cache.GetChat(ctx, chatID); err == nil && ch != nil && ch.LastMessageTS > now {
+			return ch.LastMessageTS
+		}
+	}
+	return now
 }
 
 // SendTyping notifies WhatsApp that the user started or stopped typing in chatID.
@@ -184,6 +202,9 @@ func (m *Manager) MarkChatRead(ctx context.Context, chatID string) error {
 		}
 	}
 
+	if latest, lErr := m.cache.GetChat(ctx, chatID); lErr == nil && latest != nil && ch.LastMessageID != "" && latest.LastMessageID != ch.LastMessageID {
+		return nil
+	}
 	return m.cache.MarkChatRead(ctx, chatID)
 }
 

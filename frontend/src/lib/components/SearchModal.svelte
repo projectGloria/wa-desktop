@@ -46,6 +46,7 @@
     if (debounceTimer) clearTimeout(debounceTimer)
     const trimmed = query.trim()
     if (!trimmed) {
+      searchSeq++
       results = []
       loading = false
       return
@@ -69,6 +70,7 @@
 
   function pick(hit: store.SearchHit): void {
     void chatsStore.selectChat(hit.chatId)
+    searchSeq++
     onClose()
   }
 
@@ -76,6 +78,7 @@
     if (!open) return
     if (e.key === 'Escape') {
       e.preventDefault()
+      searchSeq++
       onClose()
     } else if (e.key === 'ArrowDown' && results.length > 0) {
       e.preventDefault()
@@ -90,15 +93,35 @@
   }
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (!e.defaultPrevented && open && e.key === 'Escape') {
+      e.preventDefault()
+      searchSeq++
+      onClose()
+    }
+  }}
+/>
+
 {#if open}
   <div
     class="backdrop"
     role="presentation"
     onclick={(e) => {
-      if (e.target === e.currentTarget) onClose()
+      if (e.target === e.currentTarget) {
+        searchSeq++
+        onClose()
+      }
     }}
   >
-    <div class="modal" role="dialog" aria-modal="true" aria-label="Search messages">
+    <div
+      class="modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Search messages"
+      tabindex="-1"
+      onkeydown={handleKeydown}
+    >
       <div class="search-head">
         <input
           bind:this={inputEl}
@@ -107,7 +130,6 @@
           placeholder="Search messages (FTS5)…"
           bind:value={query}
           oninput={runSearch}
-          onkeydown={handleKeydown}
         />
         {#if chatsStore.activeChatId}
           <label class="scope-toggle">

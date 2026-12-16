@@ -75,7 +75,7 @@ func (m *Manager) ListFavoriteStickers(ctx context.Context) ([]string, error) {
 	m.mu.Unlock()
 	if cli != nil && cli.IsConnected() && m.favoritesSynced != cli {
 		for _, collection := range []appstate.WAPatchName{appstate.WAPatchRegular, appstate.WAPatchRegularLow} {
-			if err := cli.FetchAppState(ctx, collection, true, false); err != nil {
+			if err := cli.FetchAppState(ctx, collection, false, false); err != nil {
 				ids, listErr := m.cache.FavoriteStickerIDs(ctx)
 				if listErr == nil && len(ids) > 0 {
 					return ids, nil
@@ -114,7 +114,7 @@ func (m *Manager) FavoriteStickerData(ctx context.Context, id string) ([]byte, e
 	m.mu.Lock()
 	cli := m.client
 	m.mu.Unlock()
-	if cli == nil {
+	if cli == nil || !cli.IsConnected() {
 		return nil, errors.New("WhatsApp is offline")
 	}
 	data, err = cli.Download(ctx, &sticker)
@@ -129,11 +129,27 @@ func (m *Manager) handleStickerRefresh(response *waE2E.PeerDataOperationRequestR
 	defer m.favoriteRefreshMu.Unlock()
 	for _, result := range response.GetPeerDataOperationResult() {
 		sticker := result.GetStickerMessage()
-		if waiter := m.favoriteWaiters[hex.EncodeToString(sticker.GetFileSHA256())]; waiter != nil {
+		if sticker == nil {
+			continue
+		}
+		id := hex.EncodeToString(sticker.GetFileSHA256())
+		for _, ch := range m.favoriteWaiters[id] {
 			select {
-			case waiter <- sticker:
+			case ch <- sticker:
 			default:
 			}
+		}
+		delete(m.favoriteWaiters, id)
+	}
+	if len(response.GetPeerDataOperationResult()) > 0 && len(m.favoriteWaiters) > 0 {
+		for id, waiters := range m.favoriteWaiters {
+			for _, ch := range waiters {
+				select {
+				case ch <- nil:
+				default:
+				}
+			}
+			delete(m.favoriteWaiters, id)
 		}
 	}
 }
@@ -142,32 +158,47 @@ func (m *Manager) refreshFavorite(ctx context.Context, cli *whatsmeow.Client, ol
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	id := hex.EncodeToString(old.GetFileSHA256())
+	ch := make(chan *waE2E.StickerMessage, 1)
 	m.favoriteRefreshMu.Lock()
 	if m.favoriteWaiters == nil {
-		m.favoriteWaiters = make(map[string]chan *waE2E.StickerMessage)
+		m.favoriteWaiters = make(map[string][]chan *waE2E.StickerMessage)
 	}
-	if m.favoriteWaiters[id] != nil {
-		m.favoriteRefreshMu.Unlock()
-		return nil, errors.New("sticker refresh in progress")
-	}
-	ch := make(chan *waE2E.StickerMessage, 1)
-	m.favoriteWaiters[id] = ch
+	alreadyInFlight := len(m.favoriteWaiters[id]) > 0
+	m.favoriteWaiters[id] = append(m.favoriteWaiters[id], ch)
 	m.favoriteRefreshMu.Unlock()
-	defer func() { m.favoriteRefreshMu.Lock(); delete(m.favoriteWaiters, id); m.favoriteRefreshMu.Unlock() }()
-	_, err := cli.SendPeerMessage(ctx, &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
-		Type: waE2E.ProtocolMessage_PEER_DATA_OPERATION_REQUEST_MESSAGE.Enum(),
-		PeerDataOperationRequestMessage: &waE2E.PeerDataOperationRequestMessage{
-			PeerDataOperationRequestType: waE2E.PeerDataOperationRequestType_UPLOAD_STICKER.Enum(),
-			RequestStickerReupload:       []*waE2E.PeerDataOperationRequestMessage_RequestStickerReupload{{FileSHA256: proto.String(base64.StdEncoding.EncodeToString(old.GetFileSHA256()))}},
-		},
-	}})
-	if err != nil {
-		return nil, err
+	defer func() {
+		m.favoriteRefreshMu.Lock()
+		waiters := m.favoriteWaiters[id]
+		for i, w := range waiters {
+			if w == ch {
+				m.favoriteWaiters[id] = append(waiters[:i], waiters[i+1:]...)
+				break
+			}
+		}
+		if len(m.favoriteWaiters[id]) == 0 {
+			delete(m.favoriteWaiters, id)
+		}
+		m.favoriteRefreshMu.Unlock()
+	}()
+	if !alreadyInFlight {
+		_, err := cli.SendPeerMessage(ctx, &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_PEER_DATA_OPERATION_REQUEST_MESSAGE.Enum(),
+			PeerDataOperationRequestMessage: &waE2E.PeerDataOperationRequestMessage{
+				PeerDataOperationRequestType: waE2E.PeerDataOperationRequestType_UPLOAD_STICKER.Enum(),
+				RequestStickerReupload:       []*waE2E.PeerDataOperationRequestMessage_RequestStickerReupload{{FileSHA256: proto.String(base64.StdEncoding.EncodeToString(old.GetFileSHA256()))}},
+			},
+		}})
+		if err != nil {
+			return nil, err
+		}
 	}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case sticker := <-ch:
+		if sticker == nil {
+			return nil, errors.New("sticker reupload unavailable")
+		}
 		data, err := cli.Download(ctx, sticker)
 		if err != nil {
 			return nil, err
