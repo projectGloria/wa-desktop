@@ -27,7 +27,7 @@ func TestCatchUpNotificationsAndLoading(t *testing.T) {
 	chat := types.NewJID("123", types.DefaultUserServer)
 	deliver := func(id string, notify bool) {
 		t.Helper()
-		m.handleEvent(&events.Message{
+		m.handleEvent(nil, &events.Message{
 			Info:    types.MessageInfo{ID: id, Timestamp: time.Now(), MessageSource: types.MessageSource{Chat: chat, Sender: chat}},
 			Message: &waE2E.Message{Conversation: proto.String(id)},
 		})
@@ -41,7 +41,7 @@ func TestCatchUpNotificationsAndLoading(t *testing.T) {
 	}
 	deliver("missed", false)
 	m.updateStatus(func() { m.historyPending++ })
-	m.handleEvent(&events.OfflineSyncCompleted{})
+	m.handleEvent(nil, &events.OfflineSyncCompleted{})
 	if !m.Status().Syncing {
 		t.Fatal("finished before history was saved")
 	}
@@ -51,10 +51,10 @@ func TestCatchUpNotificationsAndLoading(t *testing.T) {
 	}
 	deliver("live", true)
 	m.setStatus(Status{State: StateOffline})
-	m.handleEvent(&events.OfflineSyncPreview{})
+	m.handleEvent(nil, &events.OfflineSyncPreview{})
 	deliver("replayed", false)
 	// Connected is dispatched asynchronously and may follow the empty-queue marker.
-	m.handleEvent(&events.OfflineSyncCompleted{})
+	m.handleEvent(nil, &events.OfflineSyncCompleted{})
 	m.setStatus(Status{State: StateOnline})
 	if m.Status().Syncing {
 		t.Fatal("empty backlog left the loading screen active")
