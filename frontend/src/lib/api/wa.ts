@@ -6,6 +6,7 @@ import {
   DownloadMedia,
   FetchLinkPreview,
   ForwardMessage,
+  GetCachedLinkPreview,
   GetCacheStats,
   GetChat,
   GetChats,
@@ -27,7 +28,10 @@ import {
   OpenMediaFile,
   PickAndSendFile,
   PickAttachmentPath,
-  PickAndSendSticker,
+  SaveOwnSticker,
+  ListOwnStickers,
+  DeleteOwnSticker,
+  SendOwnSticker,
   ListFavoriteStickers,
   SendFavoriteSticker,
   PickAndSetGroupPhoto,
@@ -239,7 +243,10 @@ export function openMediaFile(chatId: string, messageId: string): Promise<void> 
 
 export const listFavoriteStickers = ListFavoriteStickers
 export const sendFavoriteSticker = SendFavoriteSticker
-export const pickAndSendSticker = PickAndSendSticker
+export const saveOwnSticker = SaveOwnSticker
+export const listOwnStickers = ListOwnStickers
+export const deleteOwnSticker = DeleteOwnSticker
+export const sendOwnSticker = SendOwnSticker
 export const pickAttachmentPath = PickAttachmentPath
 
 export function pickAndSendFile(
@@ -493,6 +500,10 @@ export function fetchLinkPreview(rawURL: string): Promise<store.LinkPreview | nu
   return FetchLinkPreview(rawURL)
 }
 
+export function getCachedLinkPreview(rawURL: string): Promise<store.LinkPreview | null> {
+  return GetCachedLinkPreview(rawURL)
+}
+
 export function openExternalURL(rawURL: string): Promise<void> {
   return OpenExternalURL(rawURL)
 }
@@ -510,7 +521,7 @@ export function forwardMessage(
   fromChatId: string,
   messageId: string,
   toChatIds: string[],
-): Promise<void> {
+): Promise<string[]> {
   return ForwardMessage(fromChatId, messageId, toChatIds)
 }
 

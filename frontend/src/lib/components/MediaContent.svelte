@@ -2,6 +2,7 @@
   import type { store } from '../../../wailsjs/go/models'
   import { mediaFileUrl, mediaThumbUrl } from '../api/wa'
   import { chatsStore } from '../stores/chats.svelte'
+  import Icon from './Icon.svelte'
 
   interface Props {
     message: store.Message
@@ -24,6 +25,11 @@
     if (bytes < 1024) return `${bytes} B`
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  }
+
+  function documentType(name = '', mime = ''): string {
+    const ext = name.match(/\.([a-z0-9]{1,5})$/i)?.[1] ?? mime.split('/').pop() ?? ''
+    return ext.length <= 5 ? ext.toUpperCase() : ''
   }
 
   function formatDuration(sec: number): string {
@@ -114,12 +120,11 @@
             decoding="async"
             onload={() => onMediaLoaded?.()}
           />
-        {:else}
-          <div class="thumb-placeholder">Photo</div>
         {/if}
         <button
           type="button"
           class="overlay-btn"
+          title="Download photo"
           disabled={status === 'downloading'}
           onclick={triggerDownload}
         >
@@ -181,12 +186,11 @@
             decoding="async"
             onload={() => onMediaLoaded?.()}
           />
-        {:else}
-          <div class="thumb-placeholder">Video</div>
         {/if}
         <button
           type="button"
           class="overlay-btn"
+          title="Download video"
           disabled={status === 'downloading'}
           onclick={triggerDownload}
         >
@@ -243,13 +247,13 @@
   </div>
 {:else if message.type === 'document'}
   <div class="doc-box">
-    <div class="doc-icon">📄</div>
+    <div class="doc-icon"><Icon name="file" size={24} /></div>
     <div class="doc-info">
       <div class="doc-name" title={media?.fileName || message.body || 'Document'}>
         {media?.fileName || message.body || 'Document'}
       </div>
       <div class="doc-sub">
-        {[formatBytes(media?.size ?? 0), media?.mime?.split('/').pop()?.toUpperCase()]
+        {[formatBytes(media?.size ?? 0), documentType(media?.fileName, media?.mime)]
           .filter(Boolean)
           .join(' · ')}
       </div>
@@ -323,7 +327,7 @@
     max-height: 260px;
     border-radius: 6px;
     overflow: hidden;
-    background-color: rgba(0, 0, 0, 0.28);
+    background-color: var(--tint-strong);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -338,10 +342,6 @@
     transform: scale(1.04);
   }
 
-  .thumb-placeholder {
-    color: var(--text-muted);
-    font-size: 13px;
-  }
 
   .overlay-btn {
     position: absolute;
@@ -349,7 +349,7 @@
     border-radius: 999px;
     background-color: rgba(11, 20, 26, 0.82);
     border: 1px solid rgba(255, 255, 255, 0.16);
-    color: var(--text-primary);
+    color: #fff;
     font-size: 12.5px;
     font-weight: 600;
   }
@@ -402,13 +402,13 @@
     gap: 10px;
     padding: 6px 8px;
     border-radius: 6px;
-    background-color: rgba(0, 0, 0, 0.22);
+    background-color: var(--tint);
     color: var(--text-primary);
     text-align: left;
   }
 
   .audio-load-btn:hover:not(:disabled) {
-    background-color: rgba(0, 0, 0, 0.34);
+    background-color: var(--tint-strong);
   }
 
   .audio-icon {
@@ -416,7 +416,7 @@
     height: 30px;
     border-radius: 50%;
     background-color: var(--accent);
-    color: #111b21;
+    color: var(--on-accent);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -449,12 +449,12 @@
     max-width: 320px;
     padding: 8px 10px;
     border-radius: 6px;
-    background-color: rgba(0, 0, 0, 0.2);
+    background-color: var(--tint);
     margin-bottom: 4px;
   }
 
   .doc-icon {
-    font-size: 20px;
+    color: var(--text-secondary);
     flex-shrink: 0;
   }
 
@@ -479,7 +479,7 @@
   .doc-btn {
     padding: 5px 10px;
     border-radius: var(--radius-sm);
-    background-color: rgba(255, 255, 255, 0.1);
+    background-color: var(--tint-strong);
     color: var(--text-primary);
     font-size: 12px;
     font-weight: 600;
@@ -487,7 +487,7 @@
   }
 
   .doc-btn:hover:not(:disabled) {
-    background-color: rgba(255, 255, 255, 0.18);
+    filter: brightness(1.15);
   }
 
   .action-pill {

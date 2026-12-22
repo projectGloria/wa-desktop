@@ -248,11 +248,12 @@ func parseMessageEvent(evt *events.Message) (store.Message, *store.MediaRecord, 
 			msg.Deleted = true
 			preview = "This message was deleted"
 		case waE2E.ProtocolMessage_MESSAGE_EDIT:
-			if evt.IsEdit || proto.GetKey().GetID() == "" || proto.GetEditedMessage() == nil {
+			// evt.IsEdit is already set here: whatsmeow unwraps the EditedMessage container first.
+			if proto.GetKey().GetID() == "" || proto.GetEditedMessage() == nil {
 				return store.Message{}, nil, nil, "", false
 			}
 			unwrappedEdit := unwrapQuotedMessage(proto.GetEditedMessage())
-			if unwrappedEdit == nil {
+			if unwrappedEdit == nil || unwrappedEdit.GetProtocolMessage() != nil {
 				return store.Message{}, nil, nil, "", false
 			}
 			editedEvt := *evt

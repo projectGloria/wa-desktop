@@ -12,6 +12,7 @@
   import { chatsStore } from '../stores/chats.svelte'
   import { displayChatName, formatChatTimestamp } from '../utils/format'
   import Avatar from './Avatar.svelte'
+  import Icon from './Icon.svelte'
 
   interface Props {
     chat: store.Chat | null
@@ -96,8 +97,8 @@
 {#if chat}
   <aside class="contact-drawer" aria-label="Contact info">
     <header class="drawer-head">
-      <button type="button" class="close-btn" aria-label="Close contact info" onclick={onClose}>✕</button>
       <h3>Contact info</h3>
+      <button type="button" class="close-btn" aria-label="Close contact info" onclick={onClose}>✕</button>
     </header>
 
     <div class="drawer-body">
@@ -128,7 +129,7 @@
               onOpenSearch()
             }}
           >
-            <span class="qa-icon">🔍</span>
+            <Icon name="search" />
             <span>Search</span>
           </button>
           <button
@@ -136,11 +137,11 @@
             class="qa-btn"
             onclick={() => void chatsStore.setMute(chat, !isMuted, 0)}
           >
-            <span class="qa-icon">{isMuted ? '🔔' : '🔕'}</span>
+            <Icon name={isMuted ? 'bell' : 'muted'} />
             <span>{isMuted ? 'Unmute' : 'Mute'}</span>
           </button>
           <button type="button" class="qa-btn" onclick={onOpenCustomize}>
-            <span class="qa-icon">✎</span>
+            <Icon name="edit" />
             <span>Customize</span>
           </button>
         </div>
@@ -304,10 +305,11 @@
   }
 
   .drawer-head {
-    height: 58px;
+    height: 54px;
     padding: 0 14px;
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 12px;
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
@@ -373,7 +375,7 @@
 
   .hero-verified {
     font-size: 12px;
-    color: var(--accent);
+    color: var(--accent-text);
     font-weight: 600;
   }
 
@@ -403,10 +405,6 @@
   .qa-btn:hover {
     background-color: var(--bg-hover);
     color: var(--text-primary);
-  }
-
-  .qa-icon {
-    font-size: 15px;
   }
 
   .card {
@@ -457,8 +455,8 @@
   }
 
   .tabs button.active {
-    background-color: rgba(0, 168, 132, 0.16);
-    color: var(--accent);
+    background-color: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--accent-text);
   }
 
   .media-grid {
@@ -471,7 +469,7 @@
     aspect-ratio: 1;
     border-radius: 6px;
     overflow: hidden;
-    background-color: rgba(0, 0, 0, 0.25);
+    background-color: var(--tint);
   }
 
   .media-tile img {
@@ -522,7 +520,7 @@
   }
 
   .list-title.link {
-    color: var(--accent);
+    color: var(--accent-text);
   }
 
   .list-sub {

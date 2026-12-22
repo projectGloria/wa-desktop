@@ -1,12 +1,12 @@
 package wa
 
 import (
-	"net/http"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -53,16 +53,16 @@ type QREvent struct {
 
 // Callbacks decouples the WhatsApp manager from Wails runtime events and media storage.
 type Callbacks struct {
-	OnStatus       func(Status)
-	OnQR           func(QREvent)
-	OnMessage      func(MessageEvent)
-	OnReceipt      func(ReceiptEvent)
-	OnPresence     func(PresenceEvent)
-	OnTyping       func(TypingEvent)
-	OnContact      func(ContactEvent)
-	OnSync         func(SyncEvent)
-	OnReaction     func(ReactionEvent)
-	OnChatUpdate   func(ChatUpdateEvent)
+	OnStatus         func(Status)
+	OnQR             func(QREvent)
+	OnMessage        func(MessageEvent)
+	OnReceipt        func(ReceiptEvent)
+	OnPresence       func(PresenceEvent)
+	OnTyping         func(TypingEvent)
+	OnContact        func(ContactEvent)
+	OnSync           func(SyncEvent)
+	OnReaction       func(ReactionEvent)
+	OnChatUpdate     func(ChatUpdateEvent)
 	SaveThumbnail    func(chatID, msgID string, jpegBytes []byte) (string, error)
 	StoreLocalFile   func(chatID, msgID, srcPath, mimeType string) (string, int64, error)
 	EnsureDownloaded func(ctx context.Context, chatID, msgID string) (string, error)
@@ -72,30 +72,35 @@ type Callbacks struct {
 
 // Manager owns the whatsmeow client and its SQLite session store.
 type Manager struct {
-	favoriteRefreshMu sync.Mutex
-	favoriteWaiters   map[string][]chan *waE2E.StickerMessage
-	favoriteSyncMu    sync.Mutex
-	favoritesSynced   *whatsmeow.Client
+	favoriteRefreshMu  sync.Mutex
+	favoriteWaiters    map[string][]chan *waE2E.StickerMessage
+	favoriteSyncMu     sync.Mutex
+	favoritesSynced    *whatsmeow.Client
 	contactSyncMu      sync.Mutex
 	chatSettingsSyncMu sync.Mutex
 	mu                 sync.Mutex
-	statusMu          sync.Mutex
-	offlineComplete   bool
-	historyPending    int
-	historyTail       chan struct{}
-	historyCtx        context.Context
-	cancelHistory     context.CancelFunc
-	sessionCtx        context.Context
-	sessionCancel     context.CancelFunc
-	container         *sqlstore.Container
-	client            *whatsmeow.Client
-	cache             *store.Store
-	cb                Callbacks
+	statusMu           sync.Mutex
+	offlineComplete    bool
+	historyPending     int
+	historyTail        chan struct{}
+	historyCtx         context.Context
+	cancelHistory      context.CancelFunc
+	sessionCtx         context.Context
+	sessionCancel      context.CancelFunc
+	container          *sqlstore.Container
+	client             *whatsmeow.Client
+	cache              *store.Store
+	cb                 Callbacks
 
 	status   Status
 	lastQR   QREvent
 	qrCancel context.CancelFunc
 	closed   bool
+
+	groupFetchMu   sync.Mutex // Serializes group lookups; never held together with mu.
+	groupCache     map[types.JID]groupMembers
+	groupReceipts  map[string]map[string]struct{}
+	fetchGroupInfo func(context.Context, types.JID) (*types.GroupInfo, error) // Test hook.
 }
 
 // NewManager opens the SQLite session DB in WAL mode and prepares the sqlstore container.
@@ -162,7 +167,7 @@ func (m *Manager) Start(ctx context.Context) error {
 
 	if !hasSession {
 		m.setStatus(Status{State: StateLoggedOut})
-		return m.startQRFlow(ctx)
+		return m.startQRFlow()
 	}
 
 	go m.syncContactsFromStore(cli)
@@ -203,6 +208,8 @@ func (m *Manager) initClient(ctx context.Context) error {
 	cli.SetMediaHTTPClient(&http.Client{Transport: progressTransport{http.DefaultTransport.(*http.Transport).Clone()}})
 	cli.ManualHistorySyncDownload = true
 	cli.EmitAppStateEventsOnFullSync = true
+	// Keep retrying when the app starts offline. Pairing needs the connection error instead.
+	cli.InitialAutoReconnect = device.ID != nil
 	sessionCtx := m.getSessionCtx()
 	cli.BackgroundEventCtx = sessionCtx
 	cli.AddEventHandler(func(evt any) {
@@ -219,6 +226,7 @@ func (m *Manager) initClient(ctx context.Context) error {
 	}
 	m.historyCtx, m.cancelHistory = context.WithCancel(sessionCtx)
 	m.client = cli
+	m.groupCache = nil
 	m.mu.Unlock()
 	return nil
 }
@@ -371,6 +379,7 @@ func (m *Manager) handleEvent(cli *whatsmeow.Client, evt any) {
 		m.handleMarkChatAsRead(e)
 
 	case *events.GroupInfo:
+		m.forgetGroupParticipants(e.JID)
 		m.handleGroupInfoEvent(e)
 
 	case *events.JoinedGroup:

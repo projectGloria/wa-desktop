@@ -29,6 +29,7 @@ const (
 	linkPreviewCacheTTL = 7 * 24 * time.Hour
 	maxLinkHTMLBytes    = 512 << 10
 	maxLinkThumbBytes   = 2 << 20
+	maxLinkThumbPixels  = 16 << 20
 )
 
 var (
@@ -83,8 +84,16 @@ var blockedIPPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("240.0.0.0/4"),
 	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("2001::/32"),
 	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
 }
+
+// These ranges carry an IPv4 address that a gateway connects to, so that address is what counts.
+var (
+	nat64Prefix  = netip.MustParsePrefix("64:ff9b::/96")
+	sixToFourPfx = netip.MustParsePrefix("2002::/16")
+)
 
 func isPublicIP(ip net.IP) bool {
 	if ip == nil {
@@ -95,6 +104,15 @@ func isPublicIP(ip net.IP) bool {
 	}
 	if addr, ok := netip.AddrFromSlice(ip); ok {
 		addr = addr.Unmap()
+		if addr.Is6() {
+			raw := addr.As16()
+			if nat64Prefix.Contains(addr) {
+				return isPublicIP(net.IP(raw[12:16]))
+			}
+			if sixToFourPfx.Contains(addr) {
+				return isPublicIP(net.IP(raw[2:6]))
+			}
+		}
 		for _, pfx := range blockedIPPrefixes {
 			if pfx.Contains(addr) {
 				return false
@@ -141,6 +159,15 @@ func safeLinkHTTPClient() *http.Client {
 		Timeout:   5 * time.Second,
 		Transport: tr,
 	}
+}
+
+// CachedLinkPreview returns a previously fetched preview of any age, or nil. It never uses the network.
+func (m *Manager) CachedLinkPreview(ctx context.Context, rawURL string) (*store.LinkPreview, error) {
+	normURL, _, err := NormalizeLinkURL(rawURL)
+	if err != nil || m.store == nil {
+		return nil, err
+	}
+	return m.store.GetLinkPreview(ctx, normURL)
 }
 
 // FetchLinkPreview returns cached or freshly fetched OpenGraph/oEmbed metadata for rawURL.
@@ -423,6 +450,12 @@ func (m *Manager) downloadLinkThumb(ctx context.Context, client *http.Client, pa
 	raw, rErr := io.ReadAll(io.LimitReader(resp.Body, maxLinkThumbBytes+1))
 	if rErr != nil || len(raw) == 0 || len(raw) > maxLinkThumbBytes {
 		return "", errors.New("failed to read link thumb")
+	}
+	// A tiny file can declare enormous dimensions, so check them before decoding.
+	if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(raw)); cfgErr == nil {
+		if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxLinkThumbPixels {
+			return "", fmt.Errorf("link thumb dimensions too large (%dx%d)", cfg.Width, cfg.Height)
+		}
 	}
 	if img, _, decErr := image.Decode(bytes.NewReader(raw)); decErr == nil && img != nil {
 		var buf bytes.Buffer

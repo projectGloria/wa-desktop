@@ -1,10 +1,14 @@
 <script lang="ts">
   import VoiceRecorder from './VoiceRecorder.svelte'
-  import { tick } from 'svelte'
-  import { listFavoriteStickers, sendTyping } from '../api/wa'
+  import { tick, untrack } from 'svelte'
+  import { deleteOwnSticker, listFavoriteStickers, listOwnStickers, sendTyping } from '../api/wa'
+  import type { store } from '../../../wailsjs/go/models'
   import { chatsStore } from '../stores/chats.svelte'
   import { connection } from '../stores/connection.svelte'
   import { replyAuthorFallback, senderColor } from '../utils/format'
+  import Icon from './Icon.svelte'
+  import StickerMaker from './StickerMaker.svelte'
+  import EmojiPicker from './EmojiPicker.svelte'
   import AttachmentProgress from './AttachmentProgress.svelte'
   import LinkPreviewCard from './LinkPreviewCard.svelte'
 
@@ -20,6 +24,46 @@
   }
 
   let favorites = $state<Promise<string[]> | null>(null)
+  let ownStickers = $state<string[]>([])
+  let stickerToDelete = $state<string | null>(null)
+  let makerOpen = $state(false)
+  let emojiOpen = $state(false)
+
+  async function loadOwnStickers(): Promise<void> {
+    try {
+      ownStickers = await listOwnStickers()
+    } catch (err) {
+      chatsStore.sendError = String(err)
+    }
+  }
+
+  function toggleStickers(): void {
+    emojiOpen = false
+    stickerToDelete = null
+    favorites = favorites ? null : listFavoriteStickers()
+    if (favorites) void loadOwnStickers()
+  }
+
+  function sendSticker(id: string, source: 'favorite' | 'own'): void {
+    favorites = null
+    void chatsStore.sendSticker(id, source)
+  }
+
+  async function removeOwnSticker(id: string): Promise<void> {
+    stickerToDelete = null
+    try {
+      await deleteOwnSticker(id)
+    } catch (err) {
+      chatsStore.sendError = String(err)
+    }
+    await loadOwnStickers()
+  }
+
+  function stickerSaved(id: string, send: boolean): void {
+    makerOpen = false
+    if (send) sendSticker(id, 'own')
+    else void loadOwnStickers()
+  }
   let text = $state('')
   let textareaEl = $state<HTMLTextAreaElement | null>(null)
   let previewUrl = $state<string | null>(null)
@@ -54,7 +98,8 @@
     const el = textareaEl
     if (!el) return
     el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 140)}px`
+    // scrollHeight leaves out the borders, which box-sizing counts.
+    el.style.height = `${Math.min(el.scrollHeight + el.offsetHeight - el.clientHeight, 140)}px`
   }
 
   function stopTyping(chatId: string | null): void {
@@ -93,6 +138,33 @@
     }
   }
 
+  async function insertEmoji(emoji: string): Promise<void> {
+    const start = textareaEl?.selectionStart ?? text.length
+    const end = textareaEl?.selectionEnd ?? start
+    text = text.slice(0, start) + emoji + text.slice(end)
+    await tick()
+    textareaEl?.setSelectionRange(start + emoji.length, start + emoji.length)
+    handleInput()
+  }
+
+  function closeEmoji(): void {
+    emojiOpen = false
+    textareaEl?.focus()
+  }
+
+  // Put a message that failed to send back where it was typed, after anything written since.
+  function restoreUnsent(chatId: string | null, payload: string, replyTarget: store.Message | null): void {
+    if (!chatId) return
+    const join = (current: string) => (current.trim() ? `${current}\n${payload}` : payload)
+    if (chatsStore.activeChatId !== chatId) {
+      drafts.set(chatId, join(drafts.get(chatId) ?? ''))
+      return
+    }
+    text = join(text)
+    if (replyTarget && !chatsStore.replyTo) chatsStore.setReplyTo(replyTarget)
+    queueMicrotask(resizeTextarea)
+  }
+
   async function submit(): Promise<void> {
     if (!canSend || voiceOpen) return
     const payload = text
@@ -100,7 +172,8 @@
     const hasFile = chatsStore.pendingAttachment !== null
 
     if (!hasFile) {
-      const replyId = chatsStore.replyTo?.id ?? ''
+      const replyTarget = chatsStore.replyTo
+      const replyId = replyTarget?.id ?? ''
       text = ''
       if (chatId) drafts.delete(chatId)
       if (chatsStore.replyTo) chatsStore.setReplyTo(null)
@@ -111,7 +184,9 @@
         resizeTextarea()
         textareaEl?.focus()
       })
-      void chatsStore.sendText(payload, replyId)
+      if (!(await chatsStore.sendText(payload, replyId))) {
+        restoreUnsent(chatId, payload, replyTarget)
+      }
       return
     }
 
@@ -141,7 +216,14 @@
   }
 
   function handleKeydown(e: KeyboardEvent): void {
+    // Keys pressed while an IME is composing belong to the IME.
+    if (e.isComposing || e.keyCode === 229) return
     if (e.key === 'Escape') {
+      if (emojiOpen) {
+        e.preventDefault()
+        emojiOpen = false
+        return
+      }
       if (chatsStore.pendingAttachment) {
         e.preventDefault()
         chatsStore.clearPendingAttachment()
@@ -189,6 +271,8 @@
         }
         text = current ? (drafts.get(current) ?? '') : ''
         favorites = null
+        emojiOpen = false
+        makerOpen = false
         voiceOpen = false
         stopTyping(prevChatId)
         queueMicrotask(resizeTextarea)
@@ -239,7 +323,7 @@
   {#if chatsStore.sendError}
     <div class="send-error">
       <span>{chatsStore.sendError}</span>
-      <button type="button" onclick={() => (chatsStore.sendError = null)}>×</button>
+      <button type="button" class="reply-close" aria-label="Dismiss error" onclick={() => (chatsStore.sendError = null)}>×</button>
     </div>
   {/if}
 
@@ -296,7 +380,7 @@
   {#if !voiceOpen && composerLinkURL && !composerLinkDismissed && !chatsStore.pendingAttachment}
     <div class="link-preview-bar">
       <div class="link-preview-inner">
-        <LinkPreviewCard url={composerLinkURL} compact />
+        <LinkPreviewCard url={composerLinkURL} compact autoLoad />
       </div>
       <button
         type="button"
@@ -310,22 +394,47 @@
   {/if}
 
   {#if favorites}
-    <section class="favorites" aria-label="Favorite stickers">
-      <strong>Favorite stickers</strong>
-      <button type="button" onclick={() => { favorites = null; void chatsStore.sendSticker() }}>Choose WebP file…</button>
-      <button type="button" aria-label="Close stickers" onclick={() => favorites = null}>×</button>
+    <section class="favorites" aria-label="Stickers">
+      <header>
+      <strong>Stickers</strong>
+      <button type="button" class="text-btn" onclick={() => (makerOpen = true)}>Create sticker</button>
+      <button type="button" class="reply-close" aria-label="Close stickers" onclick={() => favorites = null}>×</button>
+      </header>
+      <div class="sticker-scroll">
+      {#if ownStickers.length}
+        <h4>Yours</h4>
+        <div class="sticker-grid">
+          {#each ownStickers as id (id)}
+            {#if stickerToDelete === id}
+              <div class="confirm-delete">
+                <button type="button" class="danger" onclick={() => removeOwnSticker(id)}>Delete</button>
+                <button type="button" onclick={() => (stickerToDelete = null)}>Keep</button>
+              </div>
+            {:else}
+              <div class="own-sticker">
+                <button type="button" aria-label="Send your sticker" onclick={() => sendSticker(id, 'own')}>
+                  <img loading="lazy" src={'/media/own-sticker?id=' + id} alt="Sticker" />
+                </button>
+                <button type="button" class="delete-sticker" title="Delete sticker" aria-label="Delete sticker"
+                  onclick={() => (stickerToDelete = id)}>×</button>
+              </div>
+            {/if}
+          {/each}
+        </div>
+        <h4>Favorites</h4>
+      {/if}
       <div class="sticker-grid">
         {#await favorites}
           <span>Loading favorites…</span>
         {:then ids}
           {#each ids as id}
             {#if failedPreviews[id]}
-              <button type="button" onclick={() => {
+              <button type="button" class="sticker-retry" title="Couldn't load this sticker. Click to try again" onclick={() => {
                 previewAttempts[id] = (previewAttempts[id] ?? 0) + 1
                 failedPreviews[id] = false
-              }}>Retry preview</button>
+              }}>Couldn't load. Retry</button>
             {:else}
-              <button type="button" aria-label="Send favorite sticker" onclick={() => { favorites = null; void chatsStore.sendSticker(id) }}>
+              <button type="button" aria-label="Send favorite sticker" onclick={() => sendSticker(id, 'favorite')}>
                 <img loading="lazy" src={'/media/favorite?id=' + encodeURIComponent(id) + '&attempt=' + (previewAttempts[id] ?? 0)}
                   alt="Sticker" onerror={() => failedPreviews[id] = true} />
               </button>
@@ -337,7 +446,14 @@
           <button type="button" onclick={() => favorites = listFavoriteStickers()}>Couldn’t load favorites. Retry</button>
         {/await}
       </div>
+      </div>
     </section>
+  {/if}
+  {#if makerOpen}
+    <StickerMaker onSaved={stickerSaved} onClose={() => (makerOpen = false)} />
+  {/if}
+  {#if emojiOpen && !voiceOpen}
+    <EmojiPicker onPick={insertEmoji} onClose={closeEmoji} />
   {/if}
   {#if voiceOpen && chatsStore.activeChatId}
     {#key chatsStore.activeChatId}
@@ -348,17 +464,27 @@
     <button
       type="button"
       class="attach-btn"
-      title="Attach image or file"
+      title="Attach image or file (you can also paste or drop one)"
       aria-label="Attach image or file"
       disabled={!online || chatsStore.uploadingMedia || chatsStore.activeChatId === null}
       onclick={() => { pickerChat = chatsStore.activeChatId; picker.click() }}
     >
-      📎
+      <Icon name="paperclip" size={21} />
+    </button>
+
+    <button type="button" class="attach-btn" title="Emoji" aria-label="Choose an emoji"
+      disabled={chatsStore.uploadingMedia || !chatsStore.activeChatId}
+      aria-expanded={emojiOpen} onclick={() => {
+        favorites = null
+        emojiOpen = !emojiOpen
+        textareaEl?.focus()
+      }}>
+      <Icon name="smile" size={21} />
     </button>
 
     <button type="button" class="attach-btn" title="Send a sticker" aria-label="Send a sticker"
       disabled={!online || chatsStore.uploadingMedia || !chatsStore.activeChatId}
-      aria-expanded={favorites !== null} onclick={() => favorites = favorites ? null : listFavoriteStickers()}>
+      aria-expanded={favorites !== null} onclick={toggleStickers}>
       <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
         <path d="M14 21H6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v8l-7 7Zm0 0v-4a3 3 0 0 1 3-3h4"/>
       </svg>
@@ -371,18 +497,15 @@
       onkeydown={handleKeydown}
       onpaste={handlePaste}
       rows="1"
-      disabled={!online || chatsStore.uploadingMedia}
-      placeholder={online
-        ? hasAttachment
-          ? 'Add a caption (optional)…'
-          : 'Type a message, paste an image, or drop a file'
-        : 'Waiting for connection…'}
+      disabled={chatsStore.uploadingMedia}
+      aria-label="Message"
+      placeholder={online ? 'Type a message' : 'Offline. You can still write a draft'}
     ></textarea>
 
     <button type="button" class="attach-btn" bind:this={microphoneButton}
       title="Record voice message" aria-label="Record voice message"
       disabled={chatsStore.uploadingMedia || !online || !chatsStore.activeChatId}
-      onclick={() => { favorites = null; chatsStore.sendError = null; voiceOpen = true }}>
+      onclick={() => { favorites = null; emojiOpen = false; chatsStore.sendError = null; voiceOpen = true }}>
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
           <rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5m-4 0h8"/>
         </svg>
@@ -401,10 +524,24 @@
 </div>
 
 <style>
-  .favorites { padding: 10px; }
-  .favorites strong { margin-right: 12px; }
-  .favorites button { color: inherit; background: transparent; border: 0; cursor: pointer; }
-  .sticker-grid { display: flex; flex-wrap: wrap; gap: 6px; max-height: 220px; overflow: auto; padding-top: 8px; }
+  .favorites { padding: 2px 4px; }
+  .favorites header { display: flex; align-items: center; gap: 8px; }
+  .favorites strong { margin-right: auto; font-size: 13px; }
+  .text-btn { padding: 4px 8px; border-radius: var(--radius-sm); font-size: 12.5px; font-weight: 600; color: var(--accent-text); }
+  .text-btn:hover { background: var(--bg-hover); }
+  .sticker-grid button { padding: 4px; border-radius: var(--radius-sm); }
+  .sticker-grid button:hover { background: var(--bg-hover); }
+  .sticker-grid .sticker-retry { width: 72px; height: 72px; border: 1px dashed var(--border-strong); font-size: 11px; line-height: 1.3; color: var(--text-secondary); }
+  .sticker-scroll { max-height: min(240px, 36vh); overflow-y: auto; padding-top: 8px; }
+  .sticker-scroll h4 { margin: 0 0 4px; font-size: 11.5px; font-weight: 600; color: var(--text-secondary); }
+  .sticker-scroll .sticker-grid + h4 { margin-top: 10px; }
+  .sticker-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+  .own-sticker { position: relative; }
+  .own-sticker .delete-sticker { position: absolute; top: 0; right: 0; width: 20px; height: 20px; padding: 0; border-radius: 50%; border: 1px solid var(--border-strong); background: var(--bg-panel); color: var(--text-primary); font-size: 14px; line-height: 1; opacity: 0; transition: opacity 120ms ease; }
+  .own-sticker:hover .delete-sticker, .delete-sticker:focus-visible { opacity: 1; }
+  .confirm-delete { display: flex; flex-direction: column; justify-content: center; gap: 4px; width: 72px; height: 72px; }
+  .confirm-delete button { border: 1px solid var(--border-strong); font-size: 11.5px; color: var(--text-primary); }
+  .confirm-delete .danger { color: var(--danger); }
   .sticker-grid img { width: 64px; height: 64px; object-fit: contain; }
 
   .composer-wrap {
@@ -449,7 +586,7 @@
   .reply-author {
     font-size: 12px;
     font-weight: 600;
-    color: var(--accent);
+    color: var(--accent-text);
   }
 
   .reply-text {
@@ -497,12 +634,15 @@
   .attachment-preview strong { overflow-wrap: anywhere; }
   .attachment-preview small { color: var(--text-secondary); }
   .attachment-preview img, .attachment-preview video {
-    width: 100%; max-height: 45vh; object-fit: contain; background: #111;
+    width: 100%; max-height: min(45vh, calc(100vh - 350px)); object-fit: contain; background: #111;
   }
   .attachment-preview textarea { resize: vertical; padding: 8px; color: inherit; background: var(--bg-hover); }
   .attachment-preview footer { display: flex; gap: 8px; justify-content: flex-end; }
   .attachment-preview button { padding: 7px 16px; border-radius: var(--radius-sm); }
-  .attachment-preview button:last-child { background: var(--accent); }
+  .attachment-preview button:hover:not(:disabled) { background: var(--bg-hover); }
+  .attachment-preview button:last-child { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+  .attachment-preview button:last-child:hover:not(:disabled) { background: var(--accent-hover); }
+  .attachment-preview button:disabled { opacity: 0.45; cursor: default; }
 
   .attach-btn {
     width: 38px;
@@ -547,10 +687,13 @@
   }
 
   textarea:focus {
-    border-color: var(--border-strong);
+    border-color: var(--accent);
   }
 
   textarea::placeholder {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     color: var(--text-muted);
   }
 
@@ -563,7 +706,7 @@
     padding: 0 16px;
     border-radius: var(--radius-md);
     background-color: var(--accent);
-    color: #111b21;
+    color: var(--on-accent);
     font-weight: 600;
     font-size: 13.5px;
     flex-shrink: 0;

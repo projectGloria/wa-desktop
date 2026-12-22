@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -38,11 +39,25 @@ func (a *App) mediaHandler() http.Handler {
 				http.NotFound(w, r)
 				return
 			}
-			w.Header().Set("Content-Type", "image/webp")
-			w.Header().Set("Cache-Control", "private, max-age=3600")
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
-			_, _ = w.Write(data)
+			serveSticker(w, data)
+			return
+		}
+		if r.URL.Path == "/media/own-sticker" {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			st, err := a.store()
+			if err != nil {
+				http.Error(w, "message cache unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			data, err := st.OwnSticker(r.Context(), r.URL.Query().Get("id"))
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			serveSticker(w, data)
 			return
 		}
 		a.mu.Lock()
@@ -90,22 +105,6 @@ func (a *App) PickAttachmentPath() (string, error) {
 		return "", errors.New("window context not ready")
 	}
 	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: "Select image or file to send"})
-}
-
-func (a *App) PickAndSendSticker(chatID, replyToID string) (bool, error) {
-	mgr, err := a.manager()
-	if err != nil {
-		return false, err
-	}
-	path, err := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
-		Title:   "Send a sticker",
-		Filters: []runtime.FileFilter{{DisplayName: "WebP stickers", Pattern: "*.webp"}},
-	})
-	if err != nil || path == "" {
-		return false, err
-	}
-	_, err = mgr.SendSticker(a.ctx, chatID, path, replyToID)
-	return err == nil, err
 }
 
 // PickAndSendFile opens the picker and sends the chosen file to chatID.
@@ -191,4 +190,68 @@ func (a *App) SendFavoriteSticker(chat, id, reply string) error {
 		return err
 	}
 	return mgr.SendFavoriteSticker(a.ctx, chat, id, reply)
+}
+
+func serveSticker(w http.ResponseWriter, data []byte) {
+	w.Header().Set("Content-Type", "image/webp")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	_, _ = w.Write(data)
+}
+
+const maxOwnStickerBytes = 1 << 20
+
+// SaveOwnSticker stores a sticker made in the app, given as base64 WebP data, and returns its ID.
+func (a *App) SaveOwnSticker(encoded string) (string, error) {
+	st, err := a.store()
+	if err != nil {
+		return "", err
+	}
+	if base64.StdEncoding.DecodedLen(len(encoded)) > maxOwnStickerBytes {
+		return "", errors.New("the sticker is too large")
+	}
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", fmt.Errorf("read sticker: %w", err)
+	}
+	if http.DetectContentType(data) != "image/webp" {
+		return "", errors.New("the sticker is not a WebP image")
+	}
+	return st.SaveOwnSticker(a.ctx, data)
+}
+
+// ListOwnStickers returns the IDs of stickers made in the app, newest first.
+func (a *App) ListOwnStickers() ([]string, error) {
+	st, err := a.store()
+	if err != nil {
+		return nil, err
+	}
+	return st.OwnStickerIDs(a.ctx)
+}
+
+// DeleteOwnSticker removes a sticker made in the app.
+func (a *App) DeleteOwnSticker(id string) error {
+	st, err := a.store()
+	if err != nil {
+		return err
+	}
+	return st.DeleteOwnSticker(a.ctx, id)
+}
+
+// SendOwnSticker sends a sticker made in the app to chat.
+func (a *App) SendOwnSticker(chat, id, reply string) error {
+	mgr, err := a.manager()
+	if err != nil {
+		return err
+	}
+	st, err := a.store()
+	if err != nil {
+		return err
+	}
+	data, err := st.OwnSticker(a.ctx, id)
+	if err != nil {
+		return fmt.Errorf("load sticker: %w", err)
+	}
+	return mgr.SendStickerData(a.ctx, chat, data, reply)
 }

@@ -11,11 +11,20 @@
   --border-strong: #313d45;
 
   --text-primary: #e9edef;
-  --text-secondary: #8696a0;
-  --text-muted: #667781;
+  --text-secondary: #9fb0ba;
+  --text-muted: #8696a0;
 
   --accent: #00a884;
   --accent-hover: #06cf9c;
+  --accent-text: #06cf9c;
+  --on-accent: #111b21;
+  --link: #7fd0f5;
+  --tint: rgba(0, 0, 0, 0.2);
+  --tint-strong: rgba(0, 0, 0, 0.32);
+  --sender-mix: 100%;
+  --out-meta: #b9d6cf;
+  --out-accent: #8ff0d4;
+  --out-danger: #ffb3bb;
   --danger: #f15c6d;
   --danger-bg: #c42b1c;
   --bubble-out: #005c4b;
@@ -42,12 +51,21 @@
   --border-strong: #b8c2c8;
 
   --text-primary: #111b21;
-  --text-secondary: #54656f;
-  --text-muted: #667781;
+  --text-secondary: #4a5b65;
+  --text-muted: #566670;
 
   --accent: #008069;
   --accent-hover: #017561;
-  --danger: #d93025;
+  --accent-text: #006a57;
+  --on-accent: #ffffff;
+  --link: #02628e;
+  --tint: rgba(0, 0, 0, 0.06);
+  --tint-strong: rgba(0, 0, 0, 0.12);
+  --sender-mix: 48%;
+  --out-meta: #4a5b65;
+  --out-accent: #006a57;
+  --out-danger: #b3261e;
+  --danger: #b3261e;
   --danger-bg: #c42b1c;
   --bubble-out: #d9fdd3;
   --bubble-in: #ffffff;
@@ -67,11 +85,20 @@
 
   --text-primary: #141413;
   --text-secondary: #5c5a54;
-  --text-muted: #8a867c;
+  --text-muted: #69655c;
 
   --accent: #d97757;
-  --accent-hover: #c56546;
-  --danger: #c83e32;
+  --accent-hover: #e08a6d;
+  --accent-text: #9c4325;
+  --on-accent: #141413;
+  --link: #1c6088;
+  --tint: rgba(0, 0, 0, 0.06);
+  --tint-strong: rgba(0, 0, 0, 0.12);
+  --sender-mix: 48%;
+  --out-meta: #5c5a54;
+  --out-accent: #9c4325;
+  --out-danger: #a8261c;
+  --danger: #a8261c;
   --danger-bg: #b83227;
   --bubble-out: #f2e2da;
   --bubble-in: #ffffff;
@@ -91,10 +118,19 @@
 
   --text-primary: #faf9f5;
   --text-secondary: #b1ada1;
-  --text-muted: #7f7b72;
+  --text-muted: #99958b;
 
   --accent: #d97757;
   --accent-hover: #e4896b;
+  --accent-text: #e4896b;
+  --on-accent: #141413;
+  --link: #7fd0f5;
+  --tint: rgba(0, 0, 0, 0.2);
+  --tint-strong: rgba(0, 0, 0, 0.32);
+  --sender-mix: 100%;
+  --out-meta: #c4bdb1;
+  --out-accent: #eb9c81;
+  --out-danger: #ff9b90;
   --danger: #e86b5e;
   --danger-bg: #b83227;
   --bubble-out: #3b261e;
@@ -131,6 +167,20 @@ button {
   border: none;
   padding: 0;
   cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+[role='dialog']:focus {
+  outline: none;
+}
+
+input[type='checkbox'],
+progress {
+  accent-color: var(--accent);
 }
 
 ::-webkit-scrollbar {

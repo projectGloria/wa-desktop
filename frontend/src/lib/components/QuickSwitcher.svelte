@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
+  import { dialogFocus } from '../utils/dialog'
   import type { store } from '../../../wailsjs/go/models'
   import { searchChats } from '../api/wa'
   import { chatsStore } from '../stores/chats.svelte'
@@ -72,6 +73,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent): void {
+    if (e.isComposing) return
     if (e.key === 'Escape') {
       e.preventDefault()
       onClose()
@@ -101,7 +103,7 @@
 {#if open}
   <div class="backdrop" role="presentation" onclick={onClose}>
     <div
-      class="modal"
+      class="modal" use:dialogFocus
       role="dialog"
       aria-modal="true"
       aria-label="Quick switch chat"
@@ -155,12 +157,12 @@
 <style>
   .backdrop {
     position: fixed;
-    inset: 0;
+    inset: var(--titlebar-height) 0 0;
     background-color: rgba(0, 0, 0, 0.55);
     display: flex;
     align-items: flex-start;
     justify-content: center;
-    padding-top: 84px;
+    padding: 48px 16px 16px;
     z-index: 100;
   }
 
@@ -193,7 +195,7 @@
   }
 
   .results {
-    max-height: 360px;
+    max-height: min(360px, calc(100vh - 160px));
     overflow-y: auto;
     padding: 6px;
   }
@@ -209,6 +211,7 @@
   }
 
   .result-row.selected {
+    --text-muted: var(--text-secondary);
     background-color: var(--bg-hover);
   }
 

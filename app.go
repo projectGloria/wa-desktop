@@ -86,6 +86,9 @@ func (a *App) startup(ctx context.Context) {
 	a.mu.Lock()
 	a.ctx = ctx
 	a.mu.Unlock()
+	if err := desktop.GuardWebViewFocus(); err != nil {
+		log.Printf("desktop: guard web view focus: %v", err)
+	}
 	go a.unreadWorker(ctx)
 	go a.initBackend()
 }
@@ -169,8 +172,8 @@ func (a *App) initBackend() {
 			return lp, mediaMgr.ReadLinkThumbBytes(lp)
 		},
 		OnClearMedia: func() {
-			if err := mediaMgr.Clear(); err != nil {
-				log.Printf("app: clear media cache failed: %v", err)
+			if err := mediaMgr.ClearAll(); err != nil {
+				log.Printf("app: clear account media failed: %v", err)
 			}
 		},
 	})

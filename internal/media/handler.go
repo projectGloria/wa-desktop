@@ -73,6 +73,12 @@ func (m *Manager) handleThumb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Thumbnails embedded in quotes have no media row; they are only addressed by their hash.
+	if strings.HasPrefix(msgID, "quote:") {
+		serveDiskFile(w, r, filepath.Join(m.thumbsDir, mediaHash(chatID, msgID)+".jpg"), "image/jpeg", "public, max-age=86400")
+		return
+	}
+
 	item, err := m.store.GetMedia(r.Context(), chatID, msgID)
 	if err != nil || item == nil || item.Record.ThumbPath == "" {
 		http.NotFound(w, r)

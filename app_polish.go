@@ -31,6 +31,7 @@ type AppSettings struct {
 	NotificationsEnabled bool   `json:"notificationsEnabled"`
 	StartMinimized       bool   `json:"startMinimized"`
 	CacheMaxMB           int    `json:"cacheMaxMB"`
+	LinkPreviews         bool   `json:"linkPreviews"`
 }
 
 // GetSelfJID returns the canonical JID of the logged-in WhatsApp account.
@@ -142,6 +143,7 @@ func (a *App) GetSettings() AppSettings {
 		NotificationsEnabled: p.NotificationsEnabled,
 		StartMinimized:       p.StartMinimized,
 		CacheMaxMB:           p.CacheMaxMB,
+		LinkPreviews:         p.LinkPreviews,
 	}
 }
 
@@ -155,6 +157,7 @@ func (a *App) UpdateSettings(s AppSettings) (AppSettings, error) {
 		p.NotificationsEnabled = s.NotificationsEnabled
 		p.StartMinimized = s.StartMinimized
 		p.CacheMaxMB = s.CacheMaxMB
+		p.LinkPreviews = s.LinkPreviews
 	}); err != nil {
 		return a.GetSettings(), err
 	}
@@ -369,6 +372,15 @@ func (a *App) FetchLinkPreview(rawURL string) (*store.LinkPreview, error) {
 	return mm.FetchLinkPreview(a.getCtx(), rawURL)
 }
 
+// GetCachedLinkPreview returns an already fetched preview for a URL, or nil, without using the network.
+func (a *App) GetCachedLinkPreview(rawURL string) (*store.LinkPreview, error) {
+	mm, err := a.mediaManager()
+	if err != nil {
+		return nil, err
+	}
+	return mm.CachedLinkPreview(a.getCtx(), rawURL)
+}
+
 // OpenExternalURL opens a validated http/https URL in the user's default browser.
 func (a *App) OpenExternalURL(rawURL string) error {
 	norm, _, err := media.NormalizeLinkURL(rawURL)
@@ -414,11 +426,11 @@ func (a *App) GetMessageInfo(chatID, messageID string) (*store.MessageInfo, erro
 	return info, nil
 }
 
-// ForwardMessage forwards a message to one or more target chats.
-func (a *App) ForwardMessage(fromChatID, messageID string, toChatIDs []string) error {
+// ForwardMessage forwards a message to one or more target chats and returns the chats that failed.
+func (a *App) ForwardMessage(fromChatID, messageID string, toChatIDs []string) ([]string, error) {
 	mgr, err := a.manager()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	return mgr.ForwardMessage(a.getCtx(), fromChatID, messageID, toChatIDs)
 }

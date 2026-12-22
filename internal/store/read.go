@@ -135,9 +135,10 @@ func scanChatRow(sc rowScanner) (Chat, error) {
 // returned in chronological order (oldest first) for direct UI rendering.
 // Pass beforeTS <= 0 to fetch the latest page.
 func (s *Store) ListMessages(ctx context.Context, chatID string, beforeTS int64, beforeID string, limit int) ([]Message, error) {
-	if limit <= 0 || limit > 200 {
+	if limit <= 0 {
 		limit = 50
 	}
+	limit = min(limit, 200)
 
 	var (
 		rows *sql.Rows

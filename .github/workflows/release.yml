@@ -66,9 +66,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Push-Location frontend
           try {
+            # PowerShell ignores native exit codes, so stop on each failure explicitly.
             npm ci
+            if ($LASTEXITCODE -ne 0) { throw "npm ci failed ($LASTEXITCODE)" }
             npm run check
+            if ($LASTEXITCODE -ne 0) { throw "npm run check failed ($LASTEXITCODE)" }
             npm run build
+            if ($LASTEXITCODE -ne 0) { throw "npm run build failed ($LASTEXITCODE)" }
           } finally {
             Pop-Location
           }
@@ -78,7 +82,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           go vet ./...
+          if ($LASTEXITCODE -ne 0) { throw "go vet failed ($LASTEXITCODE)" }
           go test -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { throw "go test failed ($LASTEXITCODE)" }
 
       - name: Stamp version and build Windows binary
         shell: pwsh
@@ -90,6 +96,7 @@ jobs:
           $wails.info.productVersion = $ver
           $wails | ConvertTo-Json -Depth 10 | Set-Content wails.json -Encoding utf8
           wails build -clean
+          if ($LASTEXITCODE -ne 0) { throw "wails build failed ($LASTEXITCODE)" }
           New-Item -ItemType Directory -Force -Path stage | Out-Null
           Copy-Item build/bin/wa-desktop.exe stage/wa-desktop.exe
 

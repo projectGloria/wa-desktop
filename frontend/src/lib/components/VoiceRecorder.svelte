@@ -264,7 +264,7 @@
   .round svg { width: 18px; fill: currentColor; }
   .actions { flex-wrap: wrap; gap: 8px; }
   .quiet { margin-right: auto; color: var(--text-secondary); background: transparent; border-color: transparent; }
-  .action { display: inline-flex; align-items: center; gap: 7px; background: var(--accent); color: #071917; border-color: transparent; }
+  .action { display: inline-flex; align-items: center; gap: 7px; background: var(--accent); color: var(--on-accent); border-color: transparent; }
   button.action:hover:enabled { background: var(--accent-hover); }
   .stop { width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
   p { margin: 0; font-size: 13px; color: var(--danger); }

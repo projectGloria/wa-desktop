@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
+  import { dialogFocus } from '../utils/dialog'
   import { settingsStore, type ThemeId } from '../stores/settings.svelte'
   import { formatFileSize } from '../utils/format'
 
@@ -45,7 +46,7 @@
       if (e.target === e.currentTarget) onClose()
     }}
   >
-    <div class="modal" role="dialog" aria-modal="true" aria-label="Settings">
+    <div class="modal" use:dialogFocus role="dialog" aria-modal="true" aria-label="Settings">
       <div class="modal-head">
         <h2>Settings</h2>
         <button type="button" class="close-btn" aria-label="Close settings" onclick={onClose}>✕</button>
@@ -118,6 +119,25 @@
 
         <div class="setting-row">
           <div class="setting-info">
+            <div class="setting-title">Load link previews automatically</div>
+            <div class="setting-desc">Linked sites in received messages can see your IP address and when you viewed them</div>
+          </div>
+          <label class="toggle">
+            <input
+              type="checkbox"
+              checked={settingsStore.linkPreviews}
+              disabled={settingsStore.saving}
+              onchange={(e) =>
+                void settingsStore.save({
+                  linkPreviews: (e.currentTarget as HTMLInputElement).checked,
+                })}
+            />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
             <div class="setting-title">Media cache limit</div>
             <div class="setting-desc">
               Currently using {formatFileSize(settingsStore.cacheStats.usedBytes)} across
@@ -161,7 +181,7 @@
 <style>
   .backdrop {
     position: fixed;
-    inset: 0;
+    inset: var(--titlebar-height) 0 0;
     background: rgba(0, 0, 0, 0.55);
     display: flex;
     align-items: center;
@@ -177,6 +197,9 @@
 
   .modal {
     width: min(480px, calc(100vw - 32px));
+    max-height: calc(100% - 32px);
+    display: flex;
+    flex-direction: column;
     background: var(--bg-panel);
     border: 1px solid var(--border-strong);
     border-radius: 10px;
@@ -216,6 +239,7 @@
 
   .modal-body {
     padding: 8px 18px 16px;
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 14px;
@@ -335,6 +359,11 @@
     background: var(--border-strong);
     border-radius: 999px;
     transition: background 140ms ease;
+  }
+
+  .toggle input:focus-visible + .slider {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .slider::before {

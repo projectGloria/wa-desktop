@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
+  import { dialogFocus } from '../utils/dialog'
   import type { store } from '../../../wailsjs/go/models'
   import { chatsStore } from '../stores/chats.svelte'
   import { displayChatName } from '../utils/format'
@@ -84,14 +85,17 @@
   {@const label = displayChatName(liveChat.name, liveChat.id)}
   <div class="backdrop" role="presentation" onclick={onClose}>
     <div
-      class="modal"
+      class="modal" use:dialogFocus
       role="dialog"
       aria-modal="true"
       aria-label="Customize appearance"
       tabindex="-1"
       onclick={(e) => e.stopPropagation()}
       onkeydown={(e) => {
-        if (e.key === 'Escape') onClose()
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          onClose()
+        }
       }}
     >
       <header class="modal-head">
@@ -154,7 +158,7 @@
 <style>
   .backdrop {
     position: fixed;
-    inset: 0;
+    inset: var(--titlebar-height) 0 0;
     background-color: rgba(0, 0, 0, 0.58);
     display: flex;
     align-items: center;
@@ -284,7 +288,7 @@
 
   .btn.primary {
     background-color: var(--accent);
-    color: #111b21;
+    color: var(--on-accent);
   }
 
   .btn.primary:hover:not(:disabled) {

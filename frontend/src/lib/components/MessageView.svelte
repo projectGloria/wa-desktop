@@ -2,6 +2,7 @@
   import { tick, untrack } from 'svelte'
   import type { store } from '../../../wailsjs/go/models'
   import { chatsStore } from '../stores/chats.svelte'
+  import { dialogFocus } from '../utils/dialog'
   import {
     dayKey,
     displayChatName,
@@ -9,6 +10,8 @@
     formatDateSeparator,
   } from '../utils/format'
   import Avatar from './Avatar.svelte'
+  import { countOnlyEmoji } from '../utils/emoji'
+  import Icon from './Icon.svelte'
   import ContactInfoDrawer from './ContactInfoDrawer.svelte'
   import CustomizeChatModal from './CustomizeChatModal.svelte'
   import ForwardModal from './ForwardModal.svelte'
@@ -125,6 +128,8 @@
       h += 140
     } else if (m.type === 'audio' || m.type === 'document') {
       h += 56
+    } else if (!m.replyToId && countOnlyEmoji(m.body)) {
+      h += countOnlyEmoji(m.body) <= 3 ? 55 : 35
     } else {
       const lines = Math.max(1, Math.ceil((m.body?.length || 12) / 48))
       h += lines * 20
@@ -422,6 +427,8 @@
       headerMenuOpen = false
       readyForOlder = false
       stickToBottom = true
+      unseenBelow = false
+      newestId = chatsStore.messages[chatsStore.messages.length - 1]?.id ?? ''
       pendingScrollDelta = 0
       measuredHeights.clear()
       heightVersion += 1
@@ -441,7 +448,12 @@
     if (seq === 0) return
     untrack(() => {
       const el = scroller
+      const newest = chatsStore.messages[chatsStore.messages.length - 1]
+      const isNew = newest !== undefined && newest.id !== newestId
+      newestId = newest?.id ?? ''
       if (!el) return
+      if (isNew && newest.fromMe) stickToBottom = true
+      else if (isNew && awayFromBottom) unseenBelow = true
       const distFromBottom = el.scrollHeight - (el.scrollTop + el.clientHeight)
       if (stickToBottom || distFromBottom < 140) {
         stickToBottom = true
@@ -450,6 +462,54 @@
         })
       }
     })
+  })
+
+  let highlightKey = $state('')
+  let highlightTimer: ReturnType<typeof setTimeout> | null = null
+
+  // Bring a search result to the middle of the pane. Heights settle as rows mount, so repeat until it holds still.
+  $effect(() => {
+    const target = chatsStore.jumpTarget
+    if (!target) return
+    untrack(() => {
+      const key = `msg:${target.messageId}`
+      stickToBottom = false
+      void (async () => {
+        const frame = () => new Promise((resolve) => requestAnimationFrame(resolve))
+        await tick()
+        await frame()
+        await frame()
+        for (let i = 0, last = -100; i < 10 && scroller && chatsStore.jumpTarget === target; i++) {
+          const idx = rows.findIndex((r) => r.key === key)
+          if (idx === -1) break
+          stickToBottom = false
+          const height = layout.offsets[idx + 1] - layout.offsets[idx]
+          programmaticScroll = true
+          scroller.scrollTop = Math.max(0, layout.offsets[idx] - Math.max(0, (viewportHeight - height) / 2))
+          scrollTop = scroller.scrollTop
+          lastScrollTop = scrollTop
+          await tick()
+          await frame()
+          await frame()
+          if (scroller && Math.abs(scroller.scrollTop - last) < 2) break
+          last = scroller?.scrollTop ?? -100
+        }
+        clearProgrammaticScrollSoon()
+        if (chatsStore.jumpTarget !== target) return
+        chatsStore.jumpTarget = null
+        highlightKey = key
+        if (highlightTimer) clearTimeout(highlightTimer)
+        highlightTimer = setTimeout(() => (highlightKey = ''), 2000)
+      })()
+    })
+  })
+
+  let awayFromBottom = $derived(layout.totalHeight - (scrollTop + viewportHeight) > 240)
+  let unseenBelow = $state(false)
+  let newestId = ''
+
+  $effect(() => {
+    if (!awayFromBottom) unseenBelow = false
   })
 
   // Remeasure a message row whenever its reactions change so pills never overlap the next bubble
@@ -478,6 +538,9 @@
       e.preventDefault()
       e.stopImmediatePropagation()
       lightbox = null
+    } else if (headerMenuOpen && e.key === 'Escape') {
+      e.preventDefault()
+      headerMenuOpen = false
     }
   }}
 />
@@ -538,7 +601,7 @@
           aria-label="Search messages"
           onclick={onOpenSearch}
         >
-          🔍
+          <Icon name="search" />
         </button>
         {#if activeChat.isGroup}
           <button
@@ -552,7 +615,7 @@
               groupInfoOpen = !groupInfoOpen
             }}
           >
-            ℹ
+            <Icon name="info" />
           </button>
         {/if}
         <div class="hdr-menu-wrap">
@@ -567,7 +630,7 @@
               headerMenuOpen = !headerMenuOpen
             }}
           >
-            ⋮
+            <Icon name="more" />
           </button>
           {#if headerMenuOpen}
             <div
@@ -576,7 +639,10 @@
               tabindex="-1"
               onclick={(e) => e.stopPropagation()}
               onkeydown={(e) => {
-                if (e.key === 'Escape') headerMenuOpen = false
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  headerMenuOpen = false
+                }
               }}
             >
               <button
@@ -693,6 +759,7 @@
             {@const sig = row.kind === 'msg' ? `${row.message.edited ? 1 : 0}:${row.message.deleted ? 1 : 0}:${row.message.body?.length ?? 0}:${row.message.media?.status ?? ''}` : ''}
             <div
               class="virtual-row"
+              class:highlight={row.key === highlightKey}
               style:transform="translateY({layout.offsets[idx]}px)"
               use:measureRow={{ key: row.key, sig }}
             >
@@ -734,6 +801,24 @@
           {/if}
         </div>
       {/each}
+      {#if awayFromBottom}
+        <div class="latest-anchor">
+          <button
+            type="button"
+            class="latest-btn"
+            class:unseen={unseenBelow}
+            aria-label={unseenBelow ? 'New messages, jump to latest' : 'Jump to latest message'}
+            title="Jump to latest message"
+            onclick={() => {
+              stickToBottom = true
+              scrollToBottom()
+            }}
+          >
+            {#if unseenBelow}New messages{/if}
+            <Icon name="down" />
+          </button>
+        </div>
+      {/if}
     </div>
 
     <MessageComposer bind:voiceOpen />
@@ -748,6 +833,7 @@
   {#if lightbox}
     <div
       class="lightbox"
+      use:dialogFocus
       role="dialog"
       aria-modal="true"
       aria-label="Full-size preview"
@@ -756,7 +842,10 @@
         if (e.target === e.currentTarget) lightbox = null
       }}
       onkeydown={(e) => {
-        if (e.key === 'Escape') lightbox = null
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          lightbox = null
+        }
       }}
     >
       <button type="button" class="lightbox-close" aria-label="Close preview" onclick={() => (lightbox = null)}>
@@ -802,6 +891,18 @@
     min-width: 0;
     height: 100%;
     display: flex;
+    position: relative;
+  }
+
+  /* Too narrow for a third column: info drawers cover the chat instead of crushing it. */
+  @media (max-width: 1020px) {
+    .conversation-shell > :global(aside) {
+      position: absolute;
+      inset: 0 0 0 auto;
+      max-width: 100%;
+      z-index: 30;
+      box-shadow: -12px 0 32px rgba(0, 0, 0, 0.35);
+    }
   }
 
   .message-pane {
@@ -960,7 +1061,7 @@
   }
 
   .header-sub.typing {
-    color: var(--accent);
+    color: var(--accent-text);
     font-weight: 500;
   }
 
@@ -1010,6 +1111,57 @@
     width: 100%;
   }
 
+  .virtual-row:has(:global(.below)) {
+    z-index: 5;
+  }
+
+  .virtual-row.highlight {
+    background-color: color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+
+  .latest-anchor {
+    position: sticky;
+    bottom: 12px;
+    z-index: 6;
+    height: 0;
+    display: flex;
+    justify-content: flex-end;
+    align-items: flex-end;
+    padding-right: 16px;
+    pointer-events: none;
+  }
+
+  .latest-btn {
+    min-width: 36px;
+    height: 36px;
+    padding: 0 8px;
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 6px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    font-weight: 600;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
+    pointer-events: auto;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .latest-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .latest-btn.unseen {
+    padding-left: 14px;
+    background: var(--accent);
+    border-color: transparent;
+    color: var(--on-accent);
+  }
+
   .date-sep {
     display: flex;
     justify-content: center;
@@ -1049,7 +1201,7 @@
 
   .lightbox {
     position: fixed;
-    inset: 0;
+    inset: var(--titlebar-height) 0 0;
     z-index: 100;
     background-color: rgba(0, 0, 0, 0.88);
     display: flex;
@@ -1068,7 +1220,7 @@
   }
 
   .lightbox-caption {
-    color: var(--text-primary);
+    color: #fff;
     font-size: 14px;
     max-width: 70vw;
     text-align: center;
@@ -1076,7 +1228,7 @@
 
   .lightbox-close {
     position: fixed;
-    top: 44px;
+    top: calc(var(--titlebar-height) + 12px);
     right: 20px;
     width: 34px;
     height: 34px;

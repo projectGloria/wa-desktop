@@ -31,6 +31,8 @@ type Prefs struct {
 	NotificationsEnabled bool   `json:"notificationsEnabled"`
 	Theme                string `json:"theme"`
 	CacheMaxMB           int    `json:"cacheMaxMB"`
+	// LinkPreviews loads previews of received links automatically, which reveals the user's IP to those sites.
+	LinkPreviews bool `json:"linkPreviews"`
 }
 
 // DefaultPrefs returns safe initial preferences.

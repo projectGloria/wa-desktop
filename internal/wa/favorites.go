@@ -87,6 +87,23 @@ func (m *Manager) ListFavoriteStickers(ctx context.Context) ([]string, error) {
 	}
 	return m.cache.FavoriteStickerIDs(ctx)
 }
+var errStickerUnavailable = errors.New("this sticker is no longer on WhatsApp's servers and your phone did not send it again. Open WhatsApp on your phone, then retry")
+
+// verifiedSticker accepts a sticker whose bytes differ from its favorite ID.
+// Some favorites sync with the hash of an earlier encoding, so the plaintext
+// hash never matches. whatsmeow compares that hash last, after the encrypted
+// file's hash and its MAC have proved the content is what the sender uploaded.
+func verifiedSticker(data []byte, err error) ([]byte, error) {
+	if errors.Is(err, whatsmeow.ErrInvalidMediaSHA256) && isWebP(data) {
+		return data, nil
+	}
+	return data, err
+}
+
+func isWebP(data []byte) bool {
+	return len(data) > 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP"
+}
+
 func (m *Manager) FavoriteStickerData(ctx context.Context, id string) ([]byte, error) {
 	if m.cache == nil {
 		return nil, errors.New("cache unavailable")
@@ -117,7 +134,7 @@ func (m *Manager) FavoriteStickerData(ctx context.Context, id string) ([]byte, e
 	if cli == nil || !cli.IsConnected() {
 		return nil, errors.New("WhatsApp is offline")
 	}
-	data, err = cli.Download(ctx, &sticker)
+	data, err = verifiedSticker(cli.Download(ctx, &sticker))
 	if err == nil || ctx.Err() != nil {
 		return data, err
 	}
@@ -194,12 +211,15 @@ func (m *Manager) refreshFavorite(ctx context.Context, cli *whatsmeow.Client, ol
 	}
 	select {
 	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, errStickerUnavailable
+		}
 		return nil, ctx.Err()
 	case sticker := <-ch:
 		if sticker == nil {
-			return nil, errors.New("sticker reupload unavailable")
+			return nil, errStickerUnavailable
 		}
-		data, err := cli.Download(ctx, sticker)
+		data, err := verifiedSticker(cli.Download(ctx, sticker))
 		if err != nil {
 			return nil, err
 		}
@@ -218,7 +238,12 @@ func (m *Manager) SendFavoriteSticker(ctx context.Context, chat, id, reply strin
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp("", "favorite-*.webp")
+	return m.SendStickerData(ctx, chat, data, reply)
+}
+
+// SendStickerData sends WebP image data as a sticker.
+func (m *Manager) SendStickerData(ctx context.Context, chat string, data []byte, reply string) error {
+	f, err := os.CreateTemp("", "sticker-*.webp")
 	if err != nil {
 		return err
 	}

@@ -7,6 +7,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 
@@ -97,6 +98,15 @@ func (m *Manager) handleMessage(evt *events.Message) {
 		if resolvedSender := m.resolveCanonicalChatID(ctx, cli, evt.Info.Sender, evt.Info.SenderAlt); resolvedSender != "" {
 			msg.SenderJID = resolvedSender
 		}
+	}
+	existing, err := m.cache.GetMessage(ctx, msg.ChatID, msg.ID)
+	if err != nil {
+		log.Printf("wa: check existing message failed (chat=%s): %v", msg.ChatID, err)
+		return
+	}
+	if existing != nil && !m.sentByAuthor(ctx, cli, evt, existing) {
+		log.Printf("wa: ignored change to another sender's message (chat=%s id=%s)", msg.ChatID, msg.ID)
+		return
 	}
 	if media != nil && len(thumb) > 0 && m.cb.SaveThumbnail != nil {
 		if tp, err := m.cb.SaveThumbnail(msg.ChatID, msg.ID, thumb); err != nil {
@@ -293,6 +303,9 @@ func (m *Manager) processHistorySync(ctx context.Context, cli *whatsmeow.Client,
 				continue
 			}
 			msg.ChatID = chatID
+			if msg.FromMe {
+				msg.Status = historyStatus(webMsg)
+			}
 			if media != nil {
 				media.ChatID = chatID
 			}
@@ -350,6 +363,25 @@ func (m *Manager) processHistorySync(ctx context.Context, cli *whatsmeow.Client,
 	return nil
 }
 
+// historyStatus maps the delivery state the phone recorded for one of our own messages.
+func historyStatus(webMsg *waWeb.WebMessageInfo) string {
+	if webMsg.Status == nil {
+		return "sent"
+	}
+	switch webMsg.GetStatus() {
+	case waWeb.WebMessageInfo_ERROR:
+		return "failed"
+	case waWeb.WebMessageInfo_DELIVERY_ACK:
+		return "delivered"
+	case waWeb.WebMessageInfo_READ:
+		return "read"
+	case waWeb.WebMessageInfo_PLAYED:
+		return "played"
+	default:
+		return "sent"
+	}
+}
+
 func (m *Manager) handleReceipt(evt *events.Receipt) {
 	if m.cache == nil || shouldIgnoreChat(evt.Chat) || len(evt.MessageIDs) == 0 {
 		return
@@ -357,13 +389,18 @@ func (m *Manager) handleReceipt(evt *events.Receipt) {
 
 	var status string
 	switch evt.Type {
-	case types.ReceiptTypeDelivered, types.ReceiptTypeSender:
+	case types.ReceiptTypeDelivered:
 		status = "delivered"
 	case types.ReceiptTypeRead, types.ReceiptTypeReadSelf:
 		status = "read"
-	case types.ReceiptTypePlayed, types.ReceiptTypePlayedSelf:
+	case types.ReceiptTypePlayed:
 		status = "played"
 	default:
+		return
+	}
+	// Our own other devices say nothing about the recipient; only their reads matter, to clear unread.
+	ownDevice := evt.IsFromMe || evt.Type == types.ReceiptTypeReadSelf
+	if ownDevice && status != "read" {
 		return
 	}
 
@@ -388,23 +425,27 @@ func (m *Manager) handleReceipt(evt *events.Receipt) {
 	if receiptUser == "" && evt.Chat.Server != types.GroupServer {
 		receiptUser = chatID
 	}
-	recordUserReceipt := evt.Type != types.ReceiptTypeReadSelf && evt.Type != types.ReceiptTypePlayedSelf && receiptUser != ""
 
-	if evt.Type == types.ReceiptTypeReadSelf {
+	if ownDevice {
 		if err := m.cache.MarkChatRead(ctx, chatID); err == nil && m.cb.OnChatUpdate != nil {
 			m.cb.OnChatUpdate(ChatUpdateEvent{ChatID: chatID})
 		}
 		return
 	}
 
-	if err := m.cache.UpdateReceipts(ctx, chatID, ids, status); err != nil {
-		log.Printf("wa: update receipts failed (chat=%s): %v", chatID, err)
-		return
-	}
-	if recordUserReceipt {
+	if receiptUser != "" {
 		if err := m.cache.UpsertMessageReceipts(ctx, chatID, ids, receiptUser, status, receiptTS); err != nil {
 			log.Printf("wa: upsert message receipts failed (chat=%s): %v", chatID, err)
 		}
+	}
+	if evt.Chat.Server == types.GroupServer {
+		// One member's receipt doesn't speak for the group.
+		m.queueGroupReceipts(cli, evt.Chat, chatID, ids)
+		return
+	}
+	if err := m.cache.UpdateReceipts(ctx, chatID, ids, status); err != nil {
+		log.Printf("wa: update receipts failed (chat=%s): %v", chatID, err)
+		return
 	}
 	if m.cb.OnReceipt != nil {
 		m.cb.OnReceipt(ReceiptEvent{ChatID: chatID, MessageIDs: ids, Status: status})

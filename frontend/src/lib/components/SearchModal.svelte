@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte'
+  import { dialogFocus } from '../utils/dialog'
   import type { store } from '../../../wailsjs/go/models'
   import { searchMessages } from '../api/wa'
   import { chatsStore } from '../stores/chats.svelte'
@@ -69,12 +70,13 @@
   }
 
   function pick(hit: store.SearchHit): void {
-    void chatsStore.selectChat(hit.chatId)
+    void chatsStore.jumpToMessage(hit.chatId, hit.messageId)
     searchSeq++
     onClose()
   }
 
   function handleKeydown(e: KeyboardEvent): void {
+    if (e.isComposing) return
     if (!open) return
     if (e.key === 'Escape') {
       e.preventDefault()
@@ -115,7 +117,7 @@
     }}
   >
     <div
-      class="modal"
+      class="modal" use:dialogFocus
       role="dialog"
       aria-modal="true"
       aria-label="Search messages"
@@ -127,7 +129,7 @@
           bind:this={inputEl}
           type="text"
           class="search-input"
-          placeholder="Search messages (FTS5)…"
+          placeholder="Search messages…"
           bind:value={query}
           oninput={runSearch}
         />
@@ -182,12 +184,12 @@
 <style>
   .backdrop {
     position: fixed;
-    inset: 0;
+    inset: var(--titlebar-height) 0 0;
     background: rgba(0, 0, 0, 0.55);
     display: flex;
     align-items: flex-start;
     justify-content: center;
-    padding-top: 72px;
+    padding-top: 36px;
     z-index: 55;
   }
 
@@ -257,6 +259,7 @@
 
   .hit-row.selected,
   .hit-row:hover {
+    --text-muted: var(--text-secondary);
     background: var(--bg-hover);
   }
 

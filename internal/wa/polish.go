@@ -909,13 +909,42 @@ func (m *Manager) handleRevokeMessage(ctx context.Context, evt *events.Message, 
 		altChat = evt.Info.RecipientAlt
 	}
 	for _, chatID := range m.chatIDCandidatesWithAlt(ctx, cli, evt.Info.Chat, altChat) {
-		if err := m.cache.MarkMessageDeleted(ctx, chatID, targetID); err != nil {
-			log.Printf("wa: mark incoming revoke failed (chat=%s): %v", chatID, err)
+		target, err := m.cache.GetMessage(ctx, chatID, targetID)
+		if err != nil {
+			log.Printf("wa: load revoked message failed (chat=%s): %v", chatID, err)
 			continue
 		}
-		if m.cb.OnMessage != nil {
-			m.cb.OnMessage(MessageEvent{ChatID: chatID, MessageID: targetID})
+		if target == nil {
+			continue
 		}
+		if evt.Info.IsFromMe || m.sentByAuthor(ctx, cli, evt, target) {
+			m.applyRevoke(ctx, chatID, targetID)
+			continue
+		}
+		if evt.Info.Chat.Server != types.GroupServer {
+			continue
+		}
+		// Group admins may delete other members' messages. The lookup can hit the network.
+		go func() {
+			lookupCtx, cancel := context.WithTimeout(m.getSessionCtx(), groupLookupTimeout)
+			defer cancel()
+			admin, err := m.isGroupAdmin(lookupCtx, cli, evt)
+			if err != nil {
+				log.Printf("wa: ignored unverified revoke (chat=%s): %v", chatID, err)
+			} else if admin {
+				m.applyRevoke(lookupCtx, chatID, targetID)
+			}
+		}()
+	}
+}
+
+func (m *Manager) applyRevoke(ctx context.Context, chatID, targetID string) {
+	if err := m.cache.MarkMessageDeleted(ctx, chatID, targetID); err != nil {
+		log.Printf("wa: mark incoming revoke failed (chat=%s): %v", chatID, err)
+		return
+	}
+	if m.cb.OnMessage != nil {
+		m.cb.OnMessage(MessageEvent{ChatID: chatID, MessageID: targetID})
 	}
 }
 
@@ -968,27 +997,28 @@ func (m *Manager) handlePinEvent(evt *events.Pin) {
 	m.applyChatPinCache(context.Background(), cli, evt.JID, pinTS, !evt.FromFullSync)
 }
 
-// ForwardMessage forwards a cached text or media message to one or more target chats.
-func (m *Manager) ForwardMessage(ctx context.Context, fromChatID, messageID string, toChatIDs []string) error {
+// ForwardMessage forwards a cached text or media message to every target chat and returns the
+// chats it could not be sent to. The error is set only when nothing could be attempted.
+func (m *Manager) ForwardMessage(ctx context.Context, fromChatID, messageID string, toChatIDs []string) ([]string, error) {
 	if m.cache == nil {
-		return errors.New("cache unavailable")
+		return nil, errors.New("cache unavailable")
 	}
 	if len(toChatIDs) == 0 {
-		return errors.New("no target chats selected")
+		return nil, errors.New("no target chats selected")
 	}
 	m.mu.Lock()
 	cli := m.client
 	m.mu.Unlock()
 	if cli == nil || !cli.IsConnected() || cli.Store == nil || cli.Store.ID == nil {
-		return errors.New("not connected to WhatsApp")
+		return nil, errors.New("not connected to WhatsApp")
 	}
 
 	src, err := m.cache.GetMessage(ctx, fromChatID, messageID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if src == nil || src.Deleted {
-		return errors.New("message not found or deleted")
+		return nil, errors.New("message not found or deleted")
 	}
 
 	fwdCtx := &waE2E.ContextInfo{
@@ -999,11 +1029,11 @@ func (m *Manager) ForwardMessage(ctx context.Context, fromChatID, messageID stri
 	if src.Type == "text" || src.Media == nil {
 		text := strings.TrimSpace(src.Body)
 		if text == "" {
-			return errors.New("cannot forward empty message")
+			return nil, errors.New("cannot forward empty message")
 		}
 		selfJID := canonicalJID(*cli.Store.ID)
 		waMsg := m.buildOutgoingTextMessage(ctx, text, fwdCtx)
-		for _, targetID := range toChatIDs {
+		return forwardEach(toChatIDs, func(targetID string) error {
 			toJID, pErr := types.ParseJID(targetID)
 			if pErr != nil {
 				return fmt.Errorf("invalid target chat %q: %w", targetID, pErr)
@@ -1043,16 +1073,16 @@ func (m *Manager) ForwardMessage(ctx context.Context, fromChatID, messageID stri
 			if m.cb.OnReceipt != nil {
 				m.cb.OnReceipt(ReceiptEvent{ChatID: canonChat, MessageIDs: []string{msgID}, Status: "sent"})
 			}
-		}
-		return nil
+			return nil
+		}), nil
 	}
 
 	if m.cb.EnsureDownloaded == nil {
-		return errors.New("media downloader unavailable")
+		return nil, errors.New("media downloader unavailable")
 	}
 	localPath, err := m.cb.EnsureDownloaded(ctx, fromChatID, messageID)
 	if err != nil {
-		return fmt.Errorf("download media to forward: %w", err)
+		return nil, fmt.Errorf("download media to forward: %w", err)
 	}
 	origName := src.Media.FileName
 	caption := src.Body
@@ -1066,12 +1096,22 @@ func (m *Manager) ForwardMessage(ctx context.Context, fromChatID, messageID stri
 	case src.Type == "audio" && src.Media.IsPTT:
 		kind = "voice"
 	}
-	for _, targetID := range toChatIDs {
-		if _, err := m.sendFileWithContext(ctx, targetID, localPath, origName, caption, "", kind, fwdCtx); err != nil {
-			return err
+	return forwardEach(toChatIDs, func(targetID string) error {
+		_, err := m.sendFileWithContext(ctx, targetID, localPath, origName, caption, "", kind, fwdCtx)
+		return err
+	}), nil
+}
+
+// forwardEach sends to every target even when some fail, and returns the failed ones (never nil).
+func forwardEach(targets []string, send func(string) error) []string {
+	failed := []string{}
+	for _, target := range targets {
+		if err := send(target); err != nil {
+			log.Printf("wa: forward failed (chat=%s): %v", target, err)
+			failed = append(failed, target)
 		}
 	}
-	return nil
+	return failed
 }
 
 // ContactInfo holds rich profile details for the Contact Info drawer.

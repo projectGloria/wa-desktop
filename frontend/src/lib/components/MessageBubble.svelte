@@ -2,6 +2,8 @@
   import type { store } from '../../../wailsjs/go/models'
   import { mediaFileUrl, mediaThumbUrl, openExternalURL } from '../api/wa'
   import { replyAuthorFallback, formatJidLabel, formatTime, senderColor } from '../utils/format'
+  import { countOnlyEmoji } from '../utils/emoji'
+  import Icon from './Icon.svelte'
   import LinkPreviewCard from './LinkPreviewCard.svelte'
   import MediaContent from './MediaContent.svelte'
 
@@ -124,6 +126,38 @@
 
   let reactPickerOpen = $state(false)
   let deleteMenuOpen = $state(false)
+  let openBelow = $state(false)
+  let alignRight = $state(false)
+  let bubbleEl = $state<HTMLDivElement>()
+  let vertical = $state(false)
+  let edge = $state<'' | 'top' | 'bottom'>('')
+
+  // Five 24px buttons with 2px gaps: a shorter bubble has no room for the column.
+  const ACTIONS_LENGTH = 128
+
+  // The buttons follow the shape of the message: a column beside a tall or squarish one, a row beside a wide one.
+  function orientActions(): void {
+    if (!bubbleEl || reactPickerOpen || deleteMenuOpen) return
+    const { offsetWidth, offsetHeight } = bubbleEl
+    vertical = offsetHeight >= ACTIONS_LENGTH && offsetHeight >= offsetWidth * 0.8
+  }
+
+  // Popovers open upwards and towards the bubble unless the message pane would cut them off.
+  function placePopover(e: MouseEvent): void {
+    const button = e.currentTarget as HTMLElement
+    const pane = button.closest('.msg-scroller')?.getBoundingClientRect()
+    if (!pane) return
+    const rect = button.getBoundingClientRect()
+    const width = 200
+    if (vertical) {
+      // Beside the column, away from the bubble when there is room.
+      alignRight = message.fromMe ? rect.left - width > pane.left : rect.right + width > pane.right
+      edge = rect.top - pane.top < 40 ? 'top' : pane.bottom - rect.bottom < 40 ? 'bottom' : ''
+      return
+    }
+    openBelow = rect.top - pane.top < 90
+    alignRight = message.fromMe ? rect.right - width > pane.left : rect.left + width > pane.right
+  }
 
   let showSender = $derived(isGroup && !message.fromMe && !grouped)
   let senderLabel = $derived(message.senderName || formatJidLabel(message.senderJid))
@@ -138,6 +172,10 @@
   let showBody = $derived(
     Boolean(message.body) &&
       !(message.type === 'document' && message.media?.fileName && message.body === message.media.fileName),
+  )
+  // Emoji on their own stand free like a sticker. A reply keeps its bubble to hold the quote.
+  let emojiCount = $derived(
+    isMedia || message.deleted || message.replyToId ? 0 : countOnlyEmoji(message.body),
   )
   let quoteAuthor = $derived(
     selfIDs.includes((message.replyToSender || '').split('@')[0])
@@ -181,6 +219,8 @@
   class:from-me={message.fromMe}
   class:grouped
   class:has-reactions={reactionGroups.length > 0}
+  onmouseenter={orientActions}
+  onfocusin={orientActions}
   onmouseleave={() => {
     reactPickerOpen = false
     deleteMenuOpen = false
@@ -188,7 +228,7 @@
   role="presentation"
 >
   {#if message.fromMe && !message.deleted}
-    <div class="actions">
+    <div class="actions" class:vertical>
       {#if onDelete}
         <div class="popover-anchor">
           <button
@@ -196,15 +236,16 @@
             class="action-btn"
             title="Delete"
             aria-label="Delete message"
-            onclick={() => {
+            onclick={(e) => {
+              placePopover(e)
               deleteMenuOpen = !deleteMenuOpen
               reactPickerOpen = false
             }}
           >
-            🗑
+            <Icon name="trash" size={16} />
           </button>
           {#if deleteMenuOpen}
-            <div class="mini-menu right">
+            <div class="mini-menu" class:right={alignRight} class:left={!alignRight} class:below={openBelow && !vertical} class:edge-top={edge === 'top'} class:edge-bottom={edge === 'bottom'}>
               <button type="button" onclick={() => chooseDelete(false)}>Delete for me</button>
               <button type="button" class="danger" onclick={() => chooseDelete(true)}>
                 Delete for everyone
@@ -220,15 +261,16 @@
             class="action-btn"
             title="React"
             aria-label="React to message"
-            onclick={() => {
+            onclick={(e) => {
+              placePopover(e)
               reactPickerOpen = !reactPickerOpen
               deleteMenuOpen = false
             }}
           >
-            ☺
+            <Icon name="smile" size={16} />
           </button>
           {#if reactPickerOpen}
-            <div class="emoji-bar right">
+            <div class="emoji-bar" class:right={alignRight} class:left={!alignRight} class:below={openBelow && !vertical} class:edge-top={edge === 'top'} class:edge-bottom={edge === 'bottom'}>
               {#each QUICK_EMOJIS as emoji (emoji)}
                 <button type="button" onclick={() => chooseEmoji(emoji)}>{emoji}</button>
               {/each}
@@ -244,7 +286,7 @@
           aria-label="Message info"
           onclick={() => onInfo(message)}
         >
-          ℹ
+          <Icon name="info" size={16} />
         </button>
       {/if}
       {#if onForward}
@@ -255,7 +297,7 @@
           aria-label="Forward message"
           onclick={() => onForward(message)}
         >
-          ↪
+          <Icon name="forward" size={16} />
         </button>
       {/if}
       {#if onReply}
@@ -266,16 +308,16 @@
           aria-label="Reply to message"
           onclick={() => onReply(message)}
         >
-          ↩
+          <Icon name="reply" size={16} />
         </button>
       {/if}
     </div>
   {/if}
 
   <div class="bubble-wrap" class:from-me={message.fromMe}>
-    <div class="bubble" class:from-me={message.fromMe} class:grouped class:sticker={isSticker}>
+    <div bind:this={bubbleEl} class="bubble" class:from-me={message.fromMe} class:grouped class:sticker={isSticker || emojiCount > 0} class:emoji-only={emojiCount > 0}>
       {#if showSender}
-        <div class="sender" style:color={senderColor(message.senderJid)}>
+        <div class="sender" style:color="color-mix(in srgb, {senderColor(message.senderJid)} var(--sender-mix), #000)">
           {senderLabel}
         </div>
       {/if}
@@ -339,7 +381,7 @@
           <MediaContent {message} {onOpenLightbox} {onMediaLoaded} />
         {/if}
         {#if showBody}
-          <p class="body">
+          <p class="body" class:big={emojiCount > 0 && emojiCount <= 3}>
             {#each bodySegments as seg}
               {#if seg.kind === 'mention'}
                 <span class="mention" class:self={seg.isSelf}>{seg.label}</span>
@@ -410,7 +452,7 @@
   </div>
 
   {#if !message.fromMe && !message.deleted}
-    <div class="actions">
+    <div class="actions" class:vertical>
       {#if onReply}
         <button
           type="button"
@@ -419,7 +461,7 @@
           aria-label="Reply to message"
           onclick={() => onReply(message)}
         >
-          ↩
+          <Icon name="reply" size={16} />
         </button>
       {/if}
       {#if onReact}
@@ -429,15 +471,16 @@
             class="action-btn"
             title="React"
             aria-label="React to message"
-            onclick={() => {
+            onclick={(e) => {
+              placePopover(e)
               reactPickerOpen = !reactPickerOpen
               deleteMenuOpen = false
             }}
           >
-            ☺
+            <Icon name="smile" size={16} />
           </button>
           {#if reactPickerOpen}
-            <div class="emoji-bar left">
+            <div class="emoji-bar" class:right={alignRight} class:left={!alignRight} class:below={openBelow && !vertical} class:edge-top={edge === 'top'} class:edge-bottom={edge === 'bottom'}>
               {#each QUICK_EMOJIS as emoji (emoji)}
                 <button type="button" onclick={() => chooseEmoji(emoji)}>{emoji}</button>
               {/each}
@@ -452,15 +495,16 @@
             class="action-btn"
             title="Delete"
             aria-label="Delete message"
-            onclick={() => {
+            onclick={(e) => {
+              placePopover(e)
               deleteMenuOpen = !deleteMenuOpen
               reactPickerOpen = false
             }}
           >
-            🗑
+            <Icon name="trash" size={16} />
           </button>
           {#if deleteMenuOpen}
-            <div class="mini-menu left">
+            <div class="mini-menu" class:right={alignRight} class:left={!alignRight} class:below={openBelow && !vertical} class:edge-top={edge === 'top'} class:edge-bottom={edge === 'bottom'}>
               <button type="button" onclick={() => chooseDelete(false)}>Delete for me</button>
             </div>
           {/if}
@@ -474,7 +518,7 @@
           aria-label="Forward message"
           onclick={() => onForward(message)}
         >
-          ↪
+          <Icon name="forward" size={16} />
         </button>
       {/if}
       {#if onInfo}
@@ -485,7 +529,7 @@
           aria-label="Message info"
           onclick={() => onInfo(message)}
         >
-          ℹ
+          <Icon name="info" size={16} />
         </button>
       {/if}
     </div>
@@ -520,6 +564,16 @@
     opacity: 0;
     flex-shrink: 0;
     transition: opacity 100ms ease;
+  }
+
+  /* The margin keeps the width of the row layout, so the message never reflows on hover. */
+  .actions.vertical {
+    flex-direction: column;
+    margin-right: 104px;
+  }
+
+  .msg-row.from-me .actions.vertical {
+    margin: 0 0 0 104px;
   }
 
   .msg-row:hover .actions,
@@ -618,6 +672,51 @@
     height: 8px;
   }
 
+  .emoji-bar.below,
+  .mini-menu.below {
+    top: 100%;
+    bottom: auto;
+    margin: 4px 0 0;
+  }
+
+  .emoji-bar.below::after,
+  .mini-menu.below::after {
+    top: auto;
+    bottom: 100%;
+  }
+
+  .vertical .emoji-bar,
+  .vertical .mini-menu {
+    top: 50%;
+    bottom: auto;
+    margin: 0 4px;
+    transform: translateY(-50%);
+  }
+
+  .vertical .right {
+    right: 100%;
+  }
+
+  .vertical .left {
+    left: 100%;
+  }
+
+  .vertical .edge-top {
+    top: 0;
+    transform: none;
+  }
+
+  .vertical .edge-bottom {
+    top: auto;
+    bottom: 0;
+    transform: none;
+  }
+
+  .vertical .emoji-bar::after,
+  .vertical .mini-menu::after {
+    display: none;
+  }
+
   .mini-menu button {
     text-align: left;
     padding: 6px 10px;
@@ -659,12 +758,34 @@
 
   .bubble.from-me {
     background-color: var(--bubble-out);
+    --text-secondary: var(--out-meta);
+    --text-muted: var(--out-meta);
+    --accent-text: var(--out-accent);
+    --danger: var(--out-danger);
   }
 
   .bubble.sticker {
     background-color: transparent;
     box-shadow: none;
     padding: 2px 4px;
+    --text-secondary: var(--text-primary);
+  }
+
+  .bubble.emoji-only {
+    min-width: 0;
+  }
+
+  .bubble.emoji-only .body {
+    font-size: 28px;
+    line-height: 1.25;
+  }
+
+  .bubble.emoji-only .body.big {
+    font-size: 44px;
+  }
+
+  .bubble.emoji-only.from-me .body {
+    text-align: right;
   }
 
   .reactions {
@@ -709,7 +830,7 @@
     padding: 5px 8px;
     border-left: 3px solid var(--accent);
     border-radius: 4px;
-    background-color: rgba(0, 0, 0, 0.12);
+    background-color: var(--tint);
     font-size: 12px;
     display: flex;
     flex-direction: column;
@@ -734,11 +855,11 @@
     border-radius: 4px;
     object-fit: cover;
     flex-shrink: 0;
-    background-color: rgba(0, 0, 0, 0.22);
+    background-color: var(--tint-strong);
   }
 
   .msg-link {
-    color: #53bdeb;
+    color: var(--link);
     text-decoration: underline;
     word-break: break-all;
   }
@@ -786,13 +907,13 @@
   }
 
   .mention {
-    color: #53bdeb;
+    color: var(--link);
     font-weight: 600;
   }
 
   .mention.self {
-    color: var(--accent);
-    background-color: rgba(0, 168, 132, 0.16);
+    color: var(--accent-text);
+    background-color: color-mix(in srgb, var(--accent) 16%, transparent);
     padding: 0 4px;
     border-radius: 4px;
   }
@@ -817,7 +938,7 @@
   }
 
   .ticks.read {
-    color: #53bdeb;
+    color: var(--link);
   }
 
   .ticks.failed {

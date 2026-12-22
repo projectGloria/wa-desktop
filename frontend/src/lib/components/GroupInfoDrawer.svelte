@@ -89,6 +89,18 @@
     editingTopic = true
   }
 
+  function focusField(node: HTMLElement): void {
+    node.focus()
+  }
+
+  // Escape cancels the edit instead of closing the drawer.
+  function cancelOnEscape(e: KeyboardEvent): void {
+    if (e.key !== 'Escape') return
+    e.preventDefault()
+    editingName = false
+    editingTopic = false
+  }
+
   async function saveTopic(): Promise<void> {
     if (!chatId || saving) return
     const next = topicDraft.trim()
@@ -183,6 +195,8 @@
             <input
               type="text"
               class="edit-input"
+              use:focusField
+              onkeydown={cancelOnEscape}
               bind:value={nameDraft}
               disabled={saving}
               maxlength="100"
@@ -237,6 +251,8 @@
               <div class="inline-form">
                 <textarea
                   class="edit-textarea"
+                  use:focusField
+                  onkeydown={cancelOnEscape}
                   rows="3"
                   bind:value={topicDraft}
                   disabled={saving}
@@ -297,7 +313,7 @@
   }
 
   .drawer-head {
-    height: 56px;
+    height: 54px;
     padding: 0 14px;
     border-bottom: 1px solid var(--border-subtle);
     display: flex;
@@ -382,7 +398,7 @@
   .edit-link {
     font-size: 11.5px;
     font-weight: 600;
-    color: var(--accent);
+    color: var(--accent-text);
     padding: 2px 6px;
     border-radius: 4px;
     flex-shrink: 0;
@@ -439,7 +455,7 @@
 
   .mini-btn.accent {
     background: var(--accent);
-    color: #111b21;
+    color: var(--on-accent);
   }
 
   .mini-btn.muted {
@@ -519,13 +535,13 @@
   }
 
   .badge.admin {
-    background: rgba(0, 168, 132, 0.16);
-    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--accent-text);
   }
 
   .badge.owner {
     background: rgba(245, 184, 65, 0.18);
-    color: #e5a93c;
+    color: color-mix(in srgb, #e5a93c var(--sender-mix), #000);
   }
 
   .status {

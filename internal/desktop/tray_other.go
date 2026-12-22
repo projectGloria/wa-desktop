@@ -20,3 +20,6 @@ func StartTray(_ []byte, _ TrayCallbacks) (*Tray, error) {
 
 func (t *Tray) SetUnread(_ int) {}
 func (t *Tray) Close()          {}
+
+// GuardWebViewFocus does nothing outside Windows.
+func GuardWebViewFocus() error { return nil }

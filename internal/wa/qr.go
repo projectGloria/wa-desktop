@@ -74,22 +74,36 @@ func (m *Manager) RequestNewQR(ctx context.Context) error {
 		return err
 	}
 	m.setStatus(Status{State: StateLoggedOut})
-	return m.startQRFlow(ctx)
+	return m.startQRFlow()
 }
 
-func (m *Manager) startQRFlow(_ context.Context) error {
+// beginQRSession cancels any previous pairing attempt and returns the context for a new one.
+func (m *Manager) beginQRSession() (context.Context, context.CancelFunc, *whatsmeow.Client, error) {
 	m.mu.Lock()
 	if m.closed || m.client == nil {
 		m.mu.Unlock()
-		return errors.New("manager is closed")
+		return nil, nil, nil, errors.New("manager is closed")
 	}
 	if m.qrCancel != nil {
 		m.qrCancel()
 	}
-	qrCtx, cancel := context.WithCancel(m.getSessionCtx())
+	// Read sessionCtx directly: getSessionCtx locks m.mu, which is already held here.
+	parent := m.sessionCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	qrCtx, cancel := context.WithCancel(parent)
 	m.qrCancel = cancel
 	cli := m.client
 	m.mu.Unlock()
+	return qrCtx, cancel, cli, nil
+}
+
+func (m *Manager) startQRFlow() error {
+	qrCtx, cancel, cli, err := m.beginQRSession()
+	if err != nil {
+		return err
+	}
 
 	qrChan, err := cli.GetQRChannel(qrCtx)
 	if err != nil {

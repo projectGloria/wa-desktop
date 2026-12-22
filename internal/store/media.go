@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -110,6 +111,29 @@ WHERE chat_id = ? AND message_id = ?;
 `, chatID, messageID)
 	if err != nil {
 		return fmt.Errorf("mark media evicted: %w", err)
+	}
+	return nil
+}
+
+// ResetInterruptedDownloads makes downloads that were cut off by an app exit available again.
+func (s *Store) ResetInterruptedDownloads(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, "UPDATE media SET status = 'pending' WHERE status = 'downloading';"); err != nil {
+		return fmt.Errorf("reset interrupted downloads: %w", err)
+	}
+	return nil
+}
+
+// ClearThumbPaths forgets thumbnails that were removed from disk.
+func (s *Store) ClearThumbPaths(ctx context.Context, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	list, err := json.Marshal(paths)
+	if err != nil {
+		return fmt.Errorf("encode thumb paths: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE media SET thumb_path = '' WHERE thumb_path IN (SELECT value FROM json_each(?));", string(list)); err != nil {
+		return fmt.Errorf("clear thumb paths: %w", err)
 	}
 	return nil
 }

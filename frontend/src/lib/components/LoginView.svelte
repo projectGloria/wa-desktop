@@ -69,6 +69,7 @@
   .login-card {
     width: 100%;
     max-width: 380px;
+    margin: auto;
     padding: 28px;
     border-radius: var(--radius-md);
     background-color: var(--bg-panel);
@@ -152,7 +153,7 @@
     padding: 8px 16px;
     border-radius: var(--radius-sm);
     background-color: var(--accent);
-    color: #111b21;
+    color: var(--on-accent);
     font-weight: 600;
     font-size: 13px;
     transition: background-color 120ms ease;

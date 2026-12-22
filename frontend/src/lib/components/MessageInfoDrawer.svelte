@@ -65,8 +65,8 @@
 {#if message}
   <aside class="info-drawer" aria-label="Message info">
     <header class="drawer-head">
-      <button type="button" class="close-btn" aria-label="Close message info" onclick={onClose}>✕</button>
       <h3>Message info</h3>
+      <button type="button" class="close-btn" aria-label="Close message info" onclick={onClose}>✕</button>
     </header>
 
     <div class="drawer-body">
@@ -183,10 +183,11 @@
   }
 
   .drawer-head {
-    height: 58px;
+    height: 54px;
     padding: 0 14px;
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 12px;
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
@@ -257,7 +258,7 @@
   .section-title {
     font-size: 12px;
     font-weight: 600;
-    color: var(--accent);
+    color: var(--accent-text);
     text-transform: uppercase;
     letter-spacing: 0.04em;
   }

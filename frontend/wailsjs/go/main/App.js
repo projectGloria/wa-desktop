@@ -14,6 +14,10 @@ export function DeleteMessage(arg1, arg2, arg3) {
   return window['go']['main']['App']['DeleteMessage'](arg1, arg2, arg3);
 }
 
+export function DeleteOwnSticker(arg1) {
+  return window['go']['main']['App']['DeleteOwnSticker'](arg1);
+}
+
 export function DownloadMedia(arg1, arg2) {
   return window['go']['main']['App']['DownloadMedia'](arg1, arg2);
 }
@@ -28,6 +32,10 @@ export function ForwardMessage(arg1, arg2, arg3) {
 
 export function GetCacheStats() {
   return window['go']['main']['App']['GetCacheStats']();
+}
+
+export function GetCachedLinkPreview(arg1) {
+  return window['go']['main']['App']['GetCachedLinkPreview'](arg1);
 }
 
 export function GetChat(arg1) {
@@ -98,6 +106,10 @@ export function ListFavoriteStickers() {
   return window['go']['main']['App']['ListFavoriteStickers']();
 }
 
+export function ListOwnStickers() {
+  return window['go']['main']['App']['ListOwnStickers']();
+}
+
 export function Logout() {
   return window['go']['main']['App']['Logout']();
 }
@@ -116,10 +128,6 @@ export function OpenMediaFile(arg1, arg2) {
 
 export function PickAndSendFile(arg1, arg2, arg3) {
   return window['go']['main']['App']['PickAndSendFile'](arg1, arg2, arg3);
-}
-
-export function PickAndSendSticker(arg1, arg2) {
-  return window['go']['main']['App']['PickAndSendSticker'](arg1, arg2);
 }
 
 export function PickAndSetGroupPhoto(arg1) {
@@ -150,6 +158,10 @@ export function RequestNewQR() {
   return window['go']['main']['App']['RequestNewQR']();
 }
 
+export function SaveOwnSticker(arg1) {
+  return window['go']['main']['App']['SaveOwnSticker'](arg1);
+}
+
 export function SaveWindowGeometry() {
   return window['go']['main']['App']['SaveWindowGeometry']();
 }
@@ -172,6 +184,10 @@ export function SendLocalFile(arg1, arg2, arg3, arg4) {
 
 export function SendMessage(arg1, arg2, arg3) {
   return window['go']['main']['App']['SendMessage'](arg1, arg2, arg3);
+}
+
+export function SendOwnSticker(arg1, arg2, arg3) {
+  return window['go']['main']['App']['SendOwnSticker'](arg1, arg2, arg3);
 }
 
 export function SendReaction(arg1, arg2, arg3, arg4) {

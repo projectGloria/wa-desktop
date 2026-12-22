@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte'
+  import { dialogFocus } from '../utils/dialog'
   import type { store } from '../../../wailsjs/go/models'
   import { searchChats } from '../api/wa'
   import { chatsStore } from '../stores/chats.svelte'
@@ -74,8 +75,9 @@
     if (!message || selectedIds.length === 0 || sending) return
     sending = true
     try {
-      const ok = await chatsStore.forwardMessage(message.chatId, message.id, selectedIds)
-      if (ok) onClose()
+      const failed = await chatsStore.forwardMessage(message.chatId, message.id, selectedIds)
+      if (failed.length === 0) onClose()
+      else selectedIds = failed
     } finally {
       sending = false
     }
@@ -99,7 +101,7 @@
       if (e.target === e.currentTarget) onClose()
     }}
   >
-    <div class="modal" role="dialog" aria-modal="true" aria-label="Forward message to">
+    <div class="modal" use:dialogFocus role="dialog" aria-modal="true" aria-label="Forward message to">
       <div class="modal-head">
         <h3>Forward message to</h3>
         <button type="button" class="close-btn" aria-label="Close" onclick={onClose}>✕</button>
@@ -159,7 +161,7 @@
 <style>
   .backdrop {
     position: fixed;
-    inset: 0;
+    inset: var(--titlebar-height) 0 0;
     z-index: 65;
     background-color: rgba(0, 0, 0, 0.58);
     display: flex;
@@ -255,7 +257,7 @@
   }
 
   .chat-row.selected {
-    background-color: rgba(0, 168, 132, 0.12);
+    background-color: color-mix(in srgb, var(--accent) 12%, transparent);
   }
 
   .checkbox {
@@ -268,7 +270,7 @@
     justify-content: center;
     font-size: 12px;
     font-weight: 700;
-    color: #111b21;
+    color: var(--on-accent);
     flex-shrink: 0;
   }
 
@@ -319,7 +321,7 @@
     padding: 8px 16px;
     border-radius: var(--radius-sm);
     background-color: var(--accent);
-    color: #111b21;
+    color: var(--on-accent);
     font-weight: 600;
     font-size: 13px;
   }

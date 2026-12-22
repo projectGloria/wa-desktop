@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,7 +12,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 7
+const currentSchemaVersion = 8
 
 // Store owns the local SQLite message cache database.
 type Store struct {
@@ -95,6 +97,11 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("apply schema v7: %w", err)
 		}
 	}
+	if version < 8 {
+		if _, err := tx.ExecContext(ctx, "CREATE TABLE own_stickers (id TEXT PRIMARY KEY, data BLOB NOT NULL)"); err != nil {
+			return fmt.Errorf("apply schema v8: %w", err)
+		}
+	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d;", currentSchemaVersion)); err != nil {
 		return fmt.Errorf("set schema version: %w", err)
 	}
@@ -104,20 +111,38 @@ func (s *Store) migrate(ctx context.Context) error {
 	return nil
 }
 
-// Clear removes all cached chats, messages, contacts, and media records (e.g. on logout).
+// Clear removes all cached chats, messages, contacts, and media records (e.g. on logout) and
+// rebuilds the database file so the deleted text can't be recovered from its free pages.
 func (s *Store) Clear(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, "PRAGMA secure_delete=ON;"); err != nil {
+		return fmt.Errorf("enable secure delete: %w", err)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin clear tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	for _, tbl := range []string{"favorite_stickers", "reactions", "message_receipts", "link_previews", "media", "messages", "chats", "contacts", "local_overrides"} {
+	for _, tbl := range []string{"own_stickers", "favorite_stickers", "reactions", "message_receipts", "link_previews", "media", "messages", "chats", "contacts", "local_overrides"} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
 			return fmt.Errorf("clear %s: %w", tbl, err)
 		}
 	}
-	return tx.Commit()
+	// The search index keeps words of deleted rows until it is rebuilt.
+	if _, err := tx.ExecContext(ctx, "INSERT INTO messages_fts(messages_fts) VALUES('rebuild');"); err != nil {
+		return fmt.Errorf("clear search index: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit clear: %w", err)
+	}
+	// VACUUM may renumber message rowids, which the search index refers to. Both are empty here.
+	if _, err := s.db.ExecContext(ctx, "VACUUM;"); err != nil {
+		return fmt.Errorf("compact cleared cache: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE);"); err != nil {
+		return fmt.Errorf("truncate cleared cache log: %w", err)
+	}
+	return nil
 }
 
 // Close flushes WAL writes and closes the database cleanly.
@@ -297,7 +322,37 @@ func (s *Store) FavoriteSticker(ctx context.Context, id string) ([]byte, error) 
 	return data, err
 }
 func (s *Store) FavoriteStickerIDs(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id FROM favorite_stickers ORDER BY rowid DESC")
+	return s.stickerIDs(ctx, "SELECT id FROM favorite_stickers ORDER BY rowid DESC")
+}
+
+// SaveOwnSticker keeps a sticker made in the app and returns its ID. Saving the same image twice keeps one copy.
+func (s *Store) SaveOwnSticker(ctx context.Context, data []byte) (string, error) {
+	sum := sha256.Sum256(data)
+	id := hex.EncodeToString(sum[:])
+	_, err := s.db.ExecContext(ctx, "INSERT INTO own_stickers VALUES (?,?) ON CONFLICT(id) DO NOTHING", id, data)
+	return id, err
+}
+
+// OwnSticker returns the WebP data of a sticker made in the app.
+func (s *Store) OwnSticker(ctx context.Context, id string) ([]byte, error) {
+	var data []byte
+	err := s.db.QueryRowContext(ctx, "SELECT data FROM own_stickers WHERE id=?", id).Scan(&data)
+	return data, err
+}
+
+// OwnStickerIDs lists the stickers made in the app, newest first.
+func (s *Store) OwnStickerIDs(ctx context.Context) ([]string, error) {
+	return s.stickerIDs(ctx, "SELECT id FROM own_stickers ORDER BY rowid DESC")
+}
+
+// DeleteOwnSticker removes a sticker made in the app. Messages already sent with it are unaffected.
+func (s *Store) DeleteOwnSticker(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM own_stickers WHERE id=?", id)
+	return err
+}
+
+func (s *Store) stickerIDs(ctx context.Context, query string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}

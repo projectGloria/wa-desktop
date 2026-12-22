@@ -10,6 +10,7 @@ class SettingsStore {
   notificationsEnabled = $state(true)
   startMinimized = $state(false)
   cacheMaxMB = $state(250)
+  linkPreviews = $state(false)
 
   cacheStats = $state<media.CacheStats>({ usedBytes: 0, maxBytes: 250 * 1024 * 1024, fileCount: 0 })
   saving = $state(false)
@@ -36,6 +37,7 @@ class SettingsStore {
     this.notificationsEnabled = s.notificationsEnabled
     this.startMinimized = s.startMinimized
     this.cacheMaxMB = s.cacheMaxMB || 250
+    this.linkPreviews = s.linkPreviews
     document.documentElement.dataset.theme = this.theme
   }
 
@@ -48,6 +50,7 @@ class SettingsStore {
         notificationsEnabled: patch.notificationsEnabled ?? this.notificationsEnabled,
         startMinimized: patch.startMinimized ?? this.startMinimized,
         cacheMaxMB: patch.cacheMaxMB ?? this.cacheMaxMB,
+        linkPreviews: patch.linkPreviews ?? this.linkPreviews,
       })
       const saved = await updateSettings(next)
       this.apply(saved)

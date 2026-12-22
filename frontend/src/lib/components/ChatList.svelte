@@ -5,6 +5,7 @@
   import { connection } from '../stores/connection.svelte'
   import { displayChatName, formatChatTimestamp } from '../utils/format'
   import Avatar from './Avatar.svelte'
+  import Icon from './Icon.svelte'
   import CustomizeChatModal from './CustomizeChatModal.svelte'
 
   interface Props {
@@ -143,7 +144,7 @@
       title="Search messages (Ctrl+Shift+F)"
       aria-label="Search messages"
     >
-      🔍
+      <Icon name="search" size={17} />
     </button>
   </div>
 
@@ -229,10 +230,10 @@
                 </span>
                 <span class="chat-badges">
                   {#if isMuted(chat)}
-                    <span class="mute-icon" title="Muted">🔇</span>
+                    <span class="mute-icon" title="Muted"><Icon name="muted" size={14} /></span>
                   {/if}
                   {#if chat.pinned > 0}
-                    <span class="pin-dot" title="Pinned">📌</span>
+                    <span class="pin-dot" title="Pinned"><Icon name="pin" size={14} /></span>
                   {/if}
                   {#if chat.unreadCount > 0}
                     <span class="unread-badge">
@@ -261,7 +262,7 @@
       </div>
     {:else}
       <span class="footer-label">
-        {connection.stats.chats} chats · {connection.stats.messages} msgs
+        {connection.stats.chats.toLocaleString()} chats · {connection.stats.messages.toLocaleString()} messages
       </span>
       <button
         type="button"
@@ -392,6 +393,12 @@
     flex-shrink: 0;
   }
 
+  @media (max-width: 860px) {
+    .sidebar {
+      width: 260px;
+    }
+  }
+
   .sidebar-top {
     padding: 10px 12px;
     border-bottom: 1px solid var(--border-subtle);
@@ -451,12 +458,11 @@
 
   .archive-count {
     font-size: 11px;
-    color: var(--accent);
+    color: var(--accent-text);
   }
 
   .mute-icon {
-    font-size: 11px;
-    opacity: 0.7;
+    color: var(--text-muted);
   }
 
   .chat-ctx-menu {
@@ -544,7 +550,7 @@
     gap: 12px;
     padding: 0 12px;
     text-align: left;
-    border-bottom: 1px solid rgba(34, 45, 52, 0.55);
+    border-bottom: 1px solid var(--border-subtle);
     transition: background-color 80ms ease;
   }
 
@@ -554,6 +560,7 @@
 
   .chat-row.active {
     background-color: var(--bg-active);
+    --text-muted: var(--text-secondary);
   }
 
   .chat-body {
@@ -588,7 +595,7 @@
   }
 
   .chat-time.has-unread {
-    color: var(--accent);
+    color: var(--accent-text);
     font-weight: 600;
   }
 
@@ -619,7 +626,7 @@
     padding: 0 5px;
     border-radius: 999px;
     background-color: var(--accent);
-    color: #111b21;
+    color: var(--on-accent);
     font-size: 11px;
     font-weight: 700;
     display: inline-flex;

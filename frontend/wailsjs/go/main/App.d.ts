@@ -11,13 +11,17 @@ export function ClearMediaCache():Promise<media.CacheStats>;
 
 export function DeleteMessage(arg1:string,arg2:string,arg3:boolean):Promise<void>;
 
+export function DeleteOwnSticker(arg1:string):Promise<void>;
+
 export function DownloadMedia(arg1:string,arg2:string):Promise<void>;
 
 export function FetchLinkPreview(arg1:string):Promise<store.LinkPreview>;
 
-export function ForwardMessage(arg1:string,arg2:string,arg3:Array<string>):Promise<void>;
+export function ForwardMessage(arg1:string,arg2:string,arg3:Array<string>):Promise<Array<string>>;
 
 export function GetCacheStats():Promise<store.Stats>;
+
+export function GetCachedLinkPreview(arg1:string):Promise<store.LinkPreview>;
 
 export function GetChat(arg1:string):Promise<store.Chat>;
 
@@ -53,6 +57,8 @@ export function ListChatMedia(arg1:string,arg2:string,arg3:number):Promise<Array
 
 export function ListFavoriteStickers():Promise<Array<string>>;
 
+export function ListOwnStickers():Promise<Array<string>>;
+
 export function Logout():Promise<void>;
 
 export function MarkChatRead(arg1:string):Promise<void>;
@@ -62,8 +68,6 @@ export function OpenExternalURL(arg1:string):Promise<void>;
 export function OpenMediaFile(arg1:string,arg2:string):Promise<void>;
 
 export function PickAndSendFile(arg1:string,arg2:string,arg3:string):Promise<store.Message>;
-
-export function PickAndSendSticker(arg1:string,arg2:string):Promise<boolean>;
 
 export function PickAndSetGroupPhoto(arg1:string):Promise<boolean>;
 
@@ -79,6 +83,8 @@ export function RemoveGroupPhoto(arg1:string):Promise<void>;
 
 export function RequestNewQR():Promise<void>;
 
+export function SaveOwnSticker(arg1:string):Promise<string>;
+
 export function SaveWindowGeometry():Promise<void>;
 
 export function SearchChats(arg1:string,arg2:number):Promise<Array<store.Chat>>;
@@ -90,6 +96,8 @@ export function SendFavoriteSticker(arg1:string,arg2:string,arg3:string):Promise
 export function SendLocalFile(arg1:string,arg2:string,arg3:string,arg4:string):Promise<store.Message>;
 
 export function SendMessage(arg1:string,arg2:string,arg3:string):Promise<store.Message>;
+
+export function SendOwnSticker(arg1:string,arg2:string,arg3:string):Promise<void>;
 
 export function SendReaction(arg1:string,arg2:string,arg3:string,arg4:string):Promise<void>;
 

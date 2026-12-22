@@ -5,6 +5,7 @@ export namespace main {
 	    notificationsEnabled: boolean;
 	    startMinimized: boolean;
 	    cacheMaxMB: number;
+	    linkPreviews: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new AppSettings(source);
@@ -16,6 +17,7 @@ export namespace main {
 	        this.notificationsEnabled = source["notificationsEnabled"];
 	        this.startMinimized = source["startMinimized"];
 	        this.cacheMaxMB = source["cacheMaxMB"];
+	        this.linkPreviews = source["linkPreviews"];
 	    }
 	}
 

@@ -74,6 +74,8 @@ type Manager struct {
 
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
+	workCtx    context.Context // Child of lifeCtx for downloads; renewed by ClearAll. Guarded by mu.
+	workCancel context.CancelFunc
 
 	mu           sync.Mutex
 	evictMu      sync.Mutex
@@ -110,7 +112,13 @@ func NewManager(baseDir string, st *store.Store, maxBytes int64, onEvent func(Me
 			return nil, fmt.Errorf("create media cache dir %s: %w", d, err)
 		}
 	}
+	if st != nil {
+		if err := st.ResetInterruptedDownloads(context.Background()); err != nil {
+			return nil, err
+		}
+	}
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+	workCtx, workCancel := context.WithCancel(lifeCtx)
 	m := &Manager{
 		baseDir:         baseDir,
 		filesDir:        filesDir,
@@ -124,6 +132,8 @@ func NewManager(baseDir string, st *store.Store, maxBytes int64, onEvent func(Me
 		linkHTTPCli:     safeLinkHTTPClient(),
 		lifeCtx:         lifeCtx,
 		lifeCancel:      lifeCancel,
+		workCtx:         workCtx,
+		workCancel:      workCancel,
 		inFlight:        make(map[string]*inFlightCall),
 		linkInFlight:    make(map[string]*linkInFlightCall),
 		avatarNeg:       make(map[string]time.Time),
@@ -780,10 +790,14 @@ func (m *Manager) evictIfNeeded() {
 	}
 
 	if total > target {
-		total -= evictOldestFiles(m.avatarDir, total-target)
+		freed, _ := evictOldestFiles(m.avatarDir, total-target)
+		total -= freed
 	}
 	if total > target {
-		evictOldestFiles(m.thumbsDir, total-target)
+		_, removed := evictOldestFiles(m.thumbsDir, total-target)
+		if err := m.store.ClearThumbPaths(ctx, removed); err != nil {
+			log.Printf("media: forget evicted thumbnails failed: %v", err)
+		}
 	}
 }
 
@@ -838,6 +852,34 @@ func (m *Manager) Clear() error {
 	return nil
 }
 
+// ClearAll cancels running downloads and removes everything stored for the account, including
+// thumbnails and custom avatars. Used on logout.
+func (m *Manager) ClearAll() error {
+	m.mu.Lock()
+	m.workCancel()
+	m.workCtx, m.workCancel = context.WithCancel(m.lifeCtx)
+	m.avatarNeg = make(map[string]time.Time)
+	m.mu.Unlock()
+
+	m.evictMu.Lock()
+	defer m.evictMu.Unlock()
+	var errs []error
+	for _, dir := range []string{m.filesDir, m.thumbsDir, m.avatarDir, m.customAvatarDir} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, e := range entries {
+			// A cancelled download removes its own open temp file.
+			if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !os.IsNotExist(err) && !strings.HasPrefix(e.Name(), ".") {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // ClearCache removes all cached media files from disk and resets SQLite media rows to pending.
 func (m *Manager) ClearCache(ctx context.Context) error {
 	if err := m.Clear(); err != nil {
@@ -873,36 +915,36 @@ func mediaHash(a, b string) string {
 }
 
 var safeExtensions = map[string]string{
-	"image/jpeg":                                                   ".jpg",
-	"image/jpg":                                                    ".jpg",
-	"image/png":                                                    ".png",
-	"image/webp":                                                   ".webp",
-	"image/gif":                                                    ".gif",
-	"image/bmp":                                                    ".bmp",
-	"image/heic":                                                   ".heic",
-	"image/heif":                                                   ".heif",
-	"video/mp4":                                                    ".mp4",
-	"video/webm":                                                   ".webm",
-	"video/quicktime":                                              ".mov",
-	"video/3gpp":                                                   ".3gp",
-	"audio/ogg":                                                    ".ogg",
-	"audio/opus":                                                   ".opus",
-	"audio/mpeg":                                                   ".mp3",
-	"audio/mp4":                                                    ".m4a",
-	"audio/aac":                                                    ".aac",
-	"audio/wav":                                                    ".wav",
-	"audio/x-wav":                                                  ".wav",
-	"audio/amr":                                                    ".amr",
-	"application/pdf":                                              ".pdf",
-	"text/plain":                                                   ".txt",
-	"text/csv":                                                     ".csv",
-	"application/json":                                             ".json",
-	"application/zip":                                              ".zip",
-	"application/msword":                                           ".doc",
+	"image/jpeg":         ".jpg",
+	"image/jpg":          ".jpg",
+	"image/png":          ".png",
+	"image/webp":         ".webp",
+	"image/gif":          ".gif",
+	"image/bmp":          ".bmp",
+	"image/heic":         ".heic",
+	"image/heif":         ".heif",
+	"video/mp4":          ".mp4",
+	"video/webm":         ".webm",
+	"video/quicktime":    ".mov",
+	"video/3gpp":         ".3gp",
+	"audio/ogg":          ".ogg",
+	"audio/opus":         ".opus",
+	"audio/mpeg":         ".mp3",
+	"audio/mp4":          ".m4a",
+	"audio/aac":          ".aac",
+	"audio/wav":          ".wav",
+	"audio/x-wav":        ".wav",
+	"audio/amr":          ".amr",
+	"application/pdf":    ".pdf",
+	"text/plain":         ".txt",
+	"text/csv":           ".csv",
+	"application/json":   ".json",
+	"application/zip":    ".zip",
+	"application/msword": ".doc",
 	"application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
-	"application/vnd.ms-excel":                                     ".xls",
-	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":       ".xlsx",
-	"application/vnd.ms-powerpoint":                                ".ppt",
+	"application/vnd.ms-excel": ".xls",
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":         ".xlsx",
+	"application/vnd.ms-powerpoint":                                             ".ppt",
 	"application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
 }
 
@@ -915,8 +957,10 @@ func extFromMime(mimeType string) string {
 }
 
 func (m *Manager) opCtx() context.Context {
-	if m.lifeCtx != nil {
-		return m.lifeCtx
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.workCtx != nil {
+		return m.workCtx
 	}
 	return context.Background()
 }
@@ -955,13 +999,13 @@ func dirSizeBytes(dir string) int64 {
 	return sum
 }
 
-func evictOldestFiles(dir string, needed int64) int64 {
+func evictOldestFiles(dir string, needed int64) (freed int64, removed []string) {
 	if needed <= 0 {
-		return 0
+		return 0, nil
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return 0
+		return 0, nil
 	}
 	type fileEntry struct {
 		path    string
@@ -984,14 +1028,14 @@ func evictOldestFiles(dir string, needed int64) int64 {
 	sort.Slice(files, func(i, j int) bool {
 		return files[i].modTime.Before(files[j].modTime)
 	})
-	var freed int64
 	for _, f := range files {
 		if freed >= needed {
 			break
 		}
 		if err := os.Remove(f.path); err == nil {
 			freed += f.size
+			removed = append(removed, f.path)
 		}
 	}
-	return freed
+	return freed, removed
 }

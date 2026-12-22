@@ -12,7 +12,10 @@
   import { connection } from './lib/stores/connection.svelte'
   import { settingsStore } from './lib/stores/settings.svelte'
 
-  let loadingMessages = $derived(connection.status.state === 'connecting' || connection.status.syncing)
+  let busy = $derived(connection.status.state === 'connecting' || Boolean(connection.status.syncing))
+  // Once shown, the workspace stays mounted through reconnects so drafts and recordings survive.
+  let workspaceReady = $state(false)
+  let loadingMessages = $derived(busy && !workspaceReady)
   let quickSwitchOpen = $state(false)
   let searchOpen = $state(false)
   let settingsOpen = $state(false)
@@ -28,6 +31,11 @@
       offConn()
       offSettings()
     }
+  })
+
+  $effect(() => {
+    if (connection.status.state === 'logged_out') workspaceReady = false
+    else if (!busy) workspaceReady = true
   })
 
   $effect(() => {
@@ -105,6 +113,11 @@
       <h1>{connection.status.state === 'connecting' ? 'Connecting to WhatsApp' : 'Syncing your messages'}</h1>
     </main>
   {:else}
+    {#if busy}
+      <div class="sync-strip" role="status">
+        {connection.status.state === 'connecting' ? 'Reconnecting to WhatsApp…' : 'Syncing your messages…'}
+      </div>
+    {/if}
     {#if connection.status.syncError}
       <div class="sync-error" role="alert">{connection.status.syncError}</div>
     {/if}
@@ -151,7 +164,7 @@
     font-size: 12.5px;
     font-weight: 500;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
-    z-index: 80;
+    z-index: 200;
     pointer-events: none;
   }
 
@@ -162,9 +175,9 @@
 
   .login-shell {
     flex: 1;
+    min-height: 0;
+    overflow-y: auto;
     display: flex;
-    align-items: center;
-    justify-content: center;
     padding: 24px;
   }
 
@@ -177,6 +190,7 @@
   }
 
   .sync-screen h1 { font-size: 18px; font-weight: 500; }
+  .sync-strip { padding: 4px 16px; font-size: 12px; text-align: center; color: var(--text-secondary); background: var(--bg-panel); }
   .sync-error { padding: 8px 16px; color: var(--text-primary); background: var(--bg-panel); }
 
   .sync-bubble {

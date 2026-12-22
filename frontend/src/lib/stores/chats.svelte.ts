@@ -25,7 +25,7 @@ import {
   onSyncEvent,
   onTypingEvent,
   openMediaFile,
-  pickAndSendSticker,
+  sendOwnSticker,
   sendFavoriteSticker,
   pickCustomAvatar as apiPickCustomAvatar,
   sendMessage,
@@ -59,6 +59,8 @@ export interface AttachmentTransfer {
 
 const CHAT_PAGE_SIZE = 50
 const MSG_PAGE_SIZE = 50
+const MAX_PAGE_SIZE = 200 // Backend cap per request
+const MAX_JUMP_PAGES = 50
 
 const STATUS_RANK: Record<string, number> = {
   '': 0,
@@ -110,6 +112,7 @@ class ChatsStore {
   liveMessageSeq = $state(0)
   chatSwitchSeq = $state(0)
   reactionSeq = $state(0)
+  jumpTarget = $state<{ messageId: string } | null>(null)
   showArchived = $state(false)
   lastReactedMsgId = ''
   toast = $state<{ text: string; isError?: boolean } | null>(null)
@@ -452,6 +455,44 @@ class ChatsStore {
     }
   }
 
+  /** Opens a chat and scrolls to one message, loading history back to it. */
+  async jumpToMessage(chatId: string, messageId: string): Promise<void> {
+    if (this.activeChatId !== chatId || this.loadingChat) await this.selectChat(chatId)
+    if (this.activeChatId !== chatId) return
+    const token = this.selectToken
+    let found = this.messages.some((m) => m.id === messageId)
+    if (!found && this.messages.length > 0) {
+      this.loadingOlder = true
+      try {
+        const loaded: store.Message[] = []
+        let oldest = this.messages[0]
+        let more = this.hasMoreMessages
+        for (let i = 0; i < MAX_JUMP_PAGES && more && !found; i++) {
+          const page = await getMessages(chatId, oldest.timestamp, oldest.id, MAX_PAGE_SIZE)
+          if (token !== this.selectToken) return
+          if (!page?.length) {
+            more = false
+            break
+          }
+          loaded.push(...page)
+          oldest = page[0]
+          more = page.length === MAX_PAGE_SIZE
+          found = page.some((m) => m.id === messageId)
+        }
+        if (found) {
+          this.mergeMessages(loaded)
+          this.hasMoreMessages = more
+        }
+      } catch {
+        // Reported below
+      } finally {
+        if (token === this.selectToken) this.loadingOlder = false
+      }
+    }
+    if (found) this.jumpTarget = { messageId }
+    else this.showToast('Could not find that message in the chat history', true)
+  }
+
   async loadOlderMessages(): Promise<number> {
     if (
       !this.activeChatId ||
@@ -541,17 +582,16 @@ class ChatsStore {
     return true
   }
 
-  async sendSticker(id?: string): Promise<void> {
+  async sendSticker(id: string, source: 'favorite' | 'own'): Promise<void> {
     const chatId = this.activeChatId
     if (!chatId || this.uploadingMedia) return
     const reply = this.replyTo
     this.uploadingMedia = true
     this.sendError = null
     try {
-      let sent = true
-      if (id) await sendFavoriteSticker(chatId, id, reply?.id ?? '')
-      else sent = await pickAndSendSticker(chatId, reply?.id ?? '')
-      if (sent && this.activeChatId === chatId && this.replyTo === reply) this.replyTo = null
+      const send = source === 'own' ? sendOwnSticker : sendFavoriteSticker
+      await send(chatId, id, reply?.id ?? '')
+      if (this.activeChatId === chatId && this.replyTo === reply) this.replyTo = null
     } catch (err) {
       if (this.activeChatId === chatId) this.sendError = String(err)
     } finally {
@@ -594,11 +634,15 @@ class ChatsStore {
     if (!chat || chat.unreadCount <= 0) return
 
     const chatId = chat.id
+    const unread = chat.unreadCount
     this.chats = this.chats.map((c) => (c.id === chatId ? { ...c, unreadCount: 0 } : c))
     try {
       await markChatRead(chatId)
     } catch {
-      // Ignore transient mark-read errors; next focus or open will retry if needed
+      // Restore the count so the next focus or open retries
+      this.chats = this.chats.map((c) =>
+        c.id === chatId && c.unreadCount === 0 ? { ...c, unreadCount: unread } : c,
+      )
     }
   }
 
@@ -639,11 +683,7 @@ class ChatsStore {
     try {
       const latest = await getMessages(chatId, 0, '', MSG_PAGE_SIZE)
       if (token !== this.selectToken || this.activeChatId !== chatId || !latest) return
-      const byId = new Map(this.messages.map((m) => [m.id, m]))
-      for (const m of latest) {
-        byId.set(m.id, m)
-      }
-      this.messages = Array.from(byId.values()).sort(compareMessages)
+      this.mergeMessages(latest)
       this.liveMessageSeq++
       void this.markActiveChatRead()
     } catch {
@@ -733,14 +773,32 @@ class ChatsStore {
     }
   }
 
+  private mergeMessages(incoming: store.Message[]): void {
+    const byId = new Map(this.messages.map((m) => [m.id, m]))
+    for (const m of incoming) byId.set(m.id, m)
+    this.messages = Array.from(byId.values()).sort(compareMessages)
+  }
+
   private async refreshActiveMessages(): Promise<void> {
     const chatId = this.activeChatId
     if (!chatId || this.loadingChat || this.loadingOlder) return
     const token = this.selectToken
     try {
-      const latest = await getMessages(chatId, 0, '', Math.max(MSG_PAGE_SIZE, this.messages.length))
-      if (token !== this.selectToken || this.activeChatId !== chatId || !latest) return
-      this.messages = latest
+      // Refresh everything on screen, page by page, without dropping history loaded by scrolling.
+      const wanted = Math.max(MSG_PAGE_SIZE, this.messages.length)
+      let seen = 0
+      let beforeTs = 0
+      let beforeId = ''
+      while (seen < wanted) {
+        const limit = Math.min(MAX_PAGE_SIZE, wanted - seen)
+        const page = await getMessages(chatId, beforeTs, beforeId, limit)
+        if (token !== this.selectToken || this.activeChatId !== chatId || !page?.length) return
+        this.mergeMessages(page)
+        if (page.length < limit) return
+        seen += page.length
+        beforeTs = page[0].timestamp
+        beforeId = page[0].id
+      }
     } catch {
       // Ignore
     }
@@ -847,18 +905,26 @@ class ChatsStore {
     }
   }
 
-  async forwardMessage(fromChatId: string, messageId: string, toChatIds: string[]): Promise<boolean> {
-    if (!fromChatId || !messageId || toChatIds.length === 0) return false
+  /** Returns the chats the message could not be sent to. */
+  async forwardMessage(fromChatId: string, messageId: string, toChatIds: string[]): Promise<string[]> {
+    if (!fromChatId || !messageId || toChatIds.length === 0) return toChatIds
     try {
-      await apiForwardMessage(fromChatId, messageId, toChatIds)
-      this.showToast(
-        toChatIds.length === 1 ? 'Message forwarded' : `Message forwarded to ${toChatIds.length} chats`,
-      )
-      return true
+      const failed = await apiForwardMessage(fromChatId, messageId, toChatIds)
+      if (failed.length > 0) {
+        this.showToast(
+          `Forwarded to ${toChatIds.length - failed.length} of ${toChatIds.length} chats. The failed ones are still selected.`,
+          true,
+        )
+      } else {
+        this.showToast(
+          toChatIds.length === 1 ? 'Message forwarded' : `Message forwarded to ${toChatIds.length} chats`,
+        )
+      }
+      return failed
     } catch (err) {
       const text = err instanceof Error ? err.message : String(err)
       this.showToast(text, true)
-      return false
+      return toChatIds
     }
   }
 

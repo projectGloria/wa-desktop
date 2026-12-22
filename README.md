@@ -7,7 +7,7 @@
 An unofficial WhatsApp client for Windows with searchable local history, quoted replies, and media sharing.
 
 <img src="https://img.shields.io/badge/Wails-v2-00a884?style=flat-square" alt="Wails v2" />
-<img src="https://img.shields.io/badge/version-0.1.2-2b2d34?style=flat-square" alt="Version 0.1.2" />
+<img src="https://img.shields.io/github/v/release/projectGloria/wa-desktop?style=flat-square&amp;label=version&amp;color=2b2d34" alt="Latest version" />
 <img src="https://img.shields.io/badge/platform-Windows_x64-2b2d34?style=flat-square" alt="Windows x64" />
 <img src="https://img.shields.io/github/last-commit/projectGloria/wa-desktop?style=flat-square&amp;color=00a884" alt="Last commit" />
 
@@ -78,7 +78,9 @@ For development with frontend hot reload, run `wails dev` from the same director
 
 ## Configuration
 
-Open **Settings** to change the theme, toggle desktop notifications, start minimized, or adjust the media cache. Defaults are the dark theme, notifications enabled, a visible window at startup, and a 250 MB media cache.
+Open **Settings** to change the theme, toggle desktop notifications, start minimized, load link previews automatically, or adjust the media cache. Defaults are the dark theme, notifications enabled, a visible window at startup, link previews only on request, and a 250 MB media cache.
+
+Loading a link preview contacts the linked site, which can then see your IP address. Links you type yourself are always previewed.
 
 Preferences are saved in `%APPDATA%\wa-desktop\config.json`. The same folder holds the linked session in `session.db`, message history in `cache.db`, and downloaded files in `media-cache\`.
 
