@@ -52,6 +52,20 @@ func RenderQRSVG(code string) (string, error) {
 
 // RequestNewQR starts (or restarts) the QR pairing flow when logged out.
 func (m *Manager) RequestNewQR(ctx context.Context) error {
+	m.accountMu.Lock()
+	defer m.accountMu.Unlock()
+	if m.cleanupPending {
+		if err := m.unlink(ctx, false); err != nil {
+			return err
+		}
+	}
+	if m.SelfJID() != "" {
+		return errors.New("already paired")
+	}
+	return m.requestQR(ctx)
+}
+
+func (m *Manager) requestQR(ctx context.Context) error {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()

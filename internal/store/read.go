@@ -11,6 +11,16 @@ import (
 // ListChats returns chats ordered by pinned DESC, last_message_ts DESC using cursor pagination.
 // Pass beforeTS <= 0 for the first page.
 func (s *Store) ListChats(ctx context.Context, beforeTS int64, beforeID string, limit int) ([]Chat, error) {
+	return s.ListFolder(ctx, beforeTS, beforeID, limit, -1)
+}
+
+func (s *Store) ArchivedCount(ctx context.Context) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM chats WHERE hidden=0 AND archived=1").Scan(&count)
+	return count, err
+}
+
+func (s *Store) ListFolder(ctx context.Context, beforeTS int64, beforeID string, limit, folder int) ([]Chat, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
@@ -39,10 +49,10 @@ SELECT
 FROM chats c
 LEFT JOIN contacts ct ON ct.jid = c.id
 LEFT JOIN local_overrides lo ON lo.jid = c.id
-WHERE c.hidden = 0
+WHERE c.hidden = 0 AND (?=-1 OR c.archived=?)
 ORDER BY c.pinned DESC, c.last_message_ts DESC, c.id DESC
 LIMIT ?;
-`, limit)
+`, folder, folder, limit)
 	} else if beforeID == "" {
 		rows, err = s.db.QueryContext(ctx, `
 SELECT
@@ -62,11 +72,11 @@ SELECT
 FROM chats c
 LEFT JOIN contacts ct ON ct.jid = c.id
 LEFT JOIN local_overrides lo ON lo.jid = c.id
-WHERE c.hidden = 0
+WHERE c.hidden = 0 AND (?=-1 OR c.archived=?)
   AND (c.pinned, c.last_message_ts) < (0, ?)
 ORDER BY c.pinned DESC, c.last_message_ts DESC, c.id DESC
 LIMIT ?;
-`, beforeTS, limit)
+`, folder, folder, beforeTS, limit)
 	} else {
 		rows, err = s.db.QueryContext(ctx, `
 SELECT
@@ -86,11 +96,11 @@ SELECT
 FROM chats c
 LEFT JOIN contacts ct ON ct.jid = c.id
 LEFT JOIN local_overrides lo ON lo.jid = c.id
-WHERE c.hidden = 0
+WHERE c.hidden = 0 AND (?=-1 OR c.archived=?)
   AND (c.pinned, c.last_message_ts, c.id) < (COALESCE((SELECT pinned FROM chats WHERE id = ?), 0), ?, ?)
 ORDER BY c.pinned DESC, c.last_message_ts DESC, c.id DESC
 LIMIT ?;
-`, beforeID, beforeTS, beforeID, limit)
+`, folder, folder, beforeID, beforeTS, beforeID, limit)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("list chats: %w", err)
@@ -325,14 +335,14 @@ func scanMessageWithMedia(sc rowScanner) (Message, error) {
 
 // ListRecentIncoming returns up to limit most recent incoming (from_me=0) messages for a chat.
 func (s *Store) ListRecentIncoming(ctx context.Context, chatID string, limit int) ([]Message, error) {
-	if limit <= 0 || limit > 100 {
+	if limit <= 0 {
 		limit = 20
 	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, chat_id, sender_jid, timestamp
 FROM messages
-WHERE chat_id = ? AND from_me = 0
-ORDER BY timestamp DESC, id DESC
+WHERE chat_id = ? AND from_me = 0 AND deleted=0
+ORDER BY timestamp DESC, rowid DESC
 LIMIT ?;
 `, chatID, limit)
 	if err != nil {

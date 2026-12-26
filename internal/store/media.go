@@ -54,7 +54,7 @@ WHERE md.chat_id = ? AND md.message_id = ?;
 // UpdateMediaState updates the local file path, size, status, and last_accessed timestamp.
 func (s *Store) UpdateMediaState(ctx context.Context, chatID, messageID, path string, size int64, status string) error {
 	now := time.Now().Unix()
-	_, err := s.db.ExecContext(ctx, `
+	result, err := s.db.ExecContext(ctx, `
 UPDATE media
 SET path = CASE WHEN ? != '' THEN ? ELSE path END,
     size = CASE WHEN ? > 0 THEN ? ELSE size END,
@@ -64,6 +64,11 @@ WHERE chat_id = ? AND message_id = ?;
 `, path, path, size, size, status, now, chatID, messageID)
 	if err != nil {
 		return fmt.Errorf("update media state: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return sql.ErrNoRows
 	}
 	return nil
 }

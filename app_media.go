@@ -20,6 +20,10 @@ import (
 // requests to the media manager once initialized.
 func (a *App) mediaHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if a.signedOut.Load() {
+			http.Error(w, "no linked account", 403)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/media/attachments/") {
 			a.handleAttachment(w, r)
 			return
@@ -144,6 +148,9 @@ func (a *App) GetMediaCacheStats() (media.CacheStats, error) {
 func (a *App) mediaManager() (*media.Manager, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.signedOut.Load() {
+		return nil, errors.New("no linked account")
+	}
 	if a.mediaMgr == nil {
 		return nil, errors.New("media cache is still initializing")
 	}
@@ -194,7 +201,7 @@ func (a *App) SendFavoriteSticker(chat, id, reply string) error {
 
 func serveSticker(w http.ResponseWriter, data []byte) {
 	w.Header().Set("Content-Type", "image/webp")
-	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	_, _ = w.Write(data)

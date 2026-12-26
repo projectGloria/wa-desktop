@@ -67,11 +67,15 @@ type Callbacks struct {
 	StoreLocalFile   func(chatID, msgID, srcPath, mimeType string) (string, int64, error)
 	EnsureDownloaded func(ctx context.Context, chatID, msgID string) (string, error)
 	FetchLinkPreview func(ctx context.Context, rawURL string) (*store.LinkPreview, []byte)
-	OnClearMedia     func()
+	OnClearMedia     func() error
+	OnMediaSaved     func()
 }
 
 // Manager owns the whatsmeow client and its SQLite session store.
 type Manager struct {
+	jobs               sync.WaitGroup
+	accountMu          sync.Mutex
+	cleanupPending     bool
 	favoriteRefreshMu  sync.Mutex
 	favoriteWaiters    map[string][]chan *waE2E.StickerMessage
 	favoriteSyncMu     sync.Mutex
@@ -233,11 +237,13 @@ func (m *Manager) initClient(ctx context.Context) error {
 
 func (m *Manager) handleEvent(cli *whatsmeow.Client, evt any) {
 	m.mu.Lock()
-	current := m.client
-	m.mu.Unlock()
-	if current != cli {
+	if m.client != cli || m.closed {
+		m.mu.Unlock()
 		return
 	}
+	m.jobs.Add(1)
+	m.mu.Unlock()
+	defer m.jobs.Done()
 	switch e := evt.(type) {
 	case *events.AppState:
 		if err := m.applyFavoriteAction(context.Background(), e); err != nil {
@@ -276,6 +282,13 @@ func (m *Manager) handleEvent(cli *whatsmeow.Client, evt any) {
 		}
 
 	case *events.PairSuccess:
+		if m.cache != nil {
+			if err := m.cache.SetAccount(m.getSessionCtx(), canonicalJID(e.ID), false); err != nil {
+				log.Printf("wa: bind paired cache: %v", err)
+				go m.externalLogout(cli)
+				return
+			}
+		}
 		m.setStatus(Status{
 			State:    StateConnecting,
 			Phone:    e.ID.User,
@@ -284,37 +297,7 @@ func (m *Manager) handleEvent(cli *whatsmeow.Client, evt any) {
 
 	case *events.LoggedOut:
 		log.Printf("wa: logged out externally (onConnect=%v reason=%v)", e.OnConnect, e.Reason)
-		m.mu.Lock()
-		if m.qrCancel != nil {
-			m.qrCancel()
-			m.qrCancel = nil
-		}
-		cli := m.client
-		m.client = nil
-		m.mu.Unlock()
-		m.resetSessionCtx()
-		m.stopHistory()
-		if cli != nil {
-			cli.Disconnect()
-			if cli.Store != nil {
-				if err := cli.Store.Delete(context.Background()); err != nil {
-					log.Printf("wa: failed to delete local device store after external logout: %v", err)
-				}
-			}
-		}
-		if m.cache != nil {
-			if err := m.cache.Clear(context.Background()); err != nil {
-				log.Printf("wa: failed to clear cache after external logout: %v", err)
-			}
-		}
-		if m.cb.OnClearMedia != nil {
-			m.cb.OnClearMedia()
-		}
-		m.setQR(QREvent{Event: "idle"})
-		m.setStatus(Status{
-			State: StateLoggedOut,
-			Error: "Session was unlinked from your phone.",
-		})
+		go m.externalLogout(cli)
 
 	case *events.StreamReplaced:
 		m.mu.Lock()
@@ -416,46 +399,12 @@ func (m *Manager) Reconnect() error {
 
 // Logout unlinks the device from WhatsApp, clears local session data, and starts a fresh QR flow.
 func (m *Manager) Logout(ctx context.Context) error {
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return errors.New("manager is closed")
+	m.accountMu.Lock()
+	defer m.accountMu.Unlock()
+	if err := m.unlink(ctx, true); err != nil {
+		return err
 	}
-	if m.qrCancel != nil {
-		m.qrCancel()
-		m.qrCancel = nil
-	}
-	cli := m.client
-	m.client = nil
-	m.mu.Unlock()
-
-	m.resetSessionCtx()
-	m.stopHistory()
-	if cli != nil {
-		if err := cli.Logout(ctx); err != nil {
-			log.Printf("wa: server logout returned error (forcing local unlink): %v", err)
-			cli.Disconnect()
-			if cli.Store != nil {
-				if delErr := cli.Store.Delete(ctx); delErr != nil {
-					log.Printf("wa: local device store delete failed: %v", delErr)
-				}
-			}
-		}
-	}
-
-	if m.cache != nil {
-		if err := m.cache.Clear(ctx); err != nil {
-			log.Printf("wa: clear local message cache on logout failed: %v", err)
-		}
-	}
-	if m.cb.OnClearMedia != nil {
-		m.cb.OnClearMedia()
-	}
-
-	m.setQR(QREvent{Event: "idle"})
-	m.setStatus(Status{State: StateLoggedOut})
-
-	return m.RequestNewQR(ctx)
+	return m.requestQR(ctx)
 }
 
 // Status returns the current connection status snapshot.
@@ -474,6 +423,8 @@ func (m *Manager) CurrentQR() QREvent {
 
 // Close disconnects the WhatsApp client and closes the SQLite session store cleanly.
 func (m *Manager) Close() {
+	m.accountMu.Lock()
+	defer m.accountMu.Unlock()
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -494,6 +445,7 @@ func (m *Manager) Close() {
 	m.mu.Unlock()
 
 	m.stopHistory()
+	m.jobs.Wait()
 	if cli != nil {
 		cli.Disconnect()
 	}

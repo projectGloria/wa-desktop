@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -83,5 +84,28 @@ func TestRenderTrayIcons(t *testing.T) {
 	uc := unread.RGBAAt(24, 7)
 	if nc.G < 150 || uc.R < 240 {
 		t.Fatalf("expected badge dot on unread icon: normal=%+v unread=%+v", nc, uc)
+	}
+}
+
+func TestLinkPreviewConsent(t *testing.T) {
+	for raw, want := range map[string]bool{
+		`{"linkPreviews":false}`:                         false,
+		`{"linkPreviews":true}`:                          true,
+		`{"linkPreviews":true,"autoLinkPreviews":false}`: false,
+		`{"autoLinkPreviews":true}`:                      true,
+		`{}`:                                             false,
+		`{"autoLinkPreviews":false}`:                     false,
+	} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ps, err := LoadPrefsStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ps.Get().LinkPreviews; got != want {
+			t.Errorf("%s: got %v", raw, got)
+		}
 	}
 }

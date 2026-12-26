@@ -6,6 +6,9 @@ import {
   forwardMessage as apiForwardMessage,
   getChat,
   getChats,
+  getMessage,
+  archivedCount,
+  onConnectionStatus,
   getMessages,
   getSelfIDs,
   getSelfJID,
@@ -122,7 +125,12 @@ class ChatsStore {
   private syncDebounce: ReturnType<typeof setTimeout> | null = null
   private typingTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private sendQueues = new Map<string, Promise<void>>()
+  private session = 0
   private selectToken = 0
+  archiveCount = $state(0)
+  private pendingIds = new Set<string>()
+  private refreshes = new Map<string, symbol>()
+  private changes = new Map<string, symbol>()
   private cursorTs = 0
   private cursorId = ''
   private pendingReload = false
@@ -146,6 +154,13 @@ class ChatsStore {
         transfer.percent = percent
       }
     })
+    const offStatus = onConnectionStatus(({ state }) => {
+      if (state === 'logged_out') this.reset()
+      if (state === 'online') {
+        void this.refreshSelfJID()
+        void this.reloadChats()
+      }
+    })
     const offReady = onBackendReady(() => {
       void this.refreshSelfJID()
       void this.reloadChats()
@@ -160,7 +175,7 @@ class ChatsStore {
       }
     })
     const offMsg = onMessageEvent((evt) => {
-      void this.handleIncomingMessage(evt.chatId)
+      void this.handleIncomingMessage(evt.chatId, evt.messageId)
     })
     const offReceipt = onReceiptEvent((evt) => {
       this.handleReceipt(evt.chatId, evt.messageIds, evt.status)
@@ -198,6 +213,7 @@ class ChatsStore {
       }
       this.typingTimers.clear()
       offProgress()
+      offStatus()
       offReady()
       offSync()
       offContact()
@@ -212,6 +228,13 @@ class ChatsStore {
   }
 
   reset(): void {
+    this.session++
+    this.changes.clear()
+    this.pendingIds.clear()
+    this.sendQueues.clear()
+    this.refreshes.clear()
+    this.archiveCount = 0
+    this.jumpTarget = null
     this.selectToken++
     if (this.toastTimer) {
       clearTimeout(this.toastTimer)
@@ -289,6 +312,7 @@ class ChatsStore {
     t.phase = 'sending'
     try {
       const message = await confirmAttachment(t.id, t.caption, t.reply)
+      if (t.controller.signal.aborted) return
       if (this.activeChatId === t.chat && !this.messages.some(m => m.id === message.id)) {
         this.messages = [...this.messages, message]
       }
@@ -297,6 +321,21 @@ class ChatsStore {
       t.error = err instanceof Error ? err.message : String(err)
       t.phase = 'failed'
     }
+  }
+
+  retryTransfer(t: AttachmentTransfer): void {
+    if (t.chat !== this.activeChatId || t.phase !== 'failed') return
+    t.controller.abort()
+    void cancelAttachment(t.id).catch(() => {})
+    const reviewing = this.previewId === t.id
+    t.id = crypto.randomUUID()
+    t.controller = new AbortController()
+    t.messageId = ''
+    t.error = ''
+    t.phase = 'preparing'
+    t.percent = 0
+    if (reviewing) this.previewId = t.id
+    void this.prepareTransfer(t)
   }
 
   discardTransfer(t: AttachmentTransfer) {
@@ -328,9 +367,13 @@ class ChatsStore {
       return
     }
     this.loadingChats = true
+    const session = this.session
+    const folder = this.showArchived
     try {
       const fetchLimit = Math.min(200, Math.max(CHAT_PAGE_SIZE, this.chats.length))
-      const page = await getChats(0, '', fetchLimit)
+      const [page, count] = await Promise.all([getChats(0, '', fetchLimit, folder), archivedCount()])
+      if (session !== this.session || folder !== this.showArchived) return
+      this.archiveCount = count
       const list = page ?? []
       if (list.length > 0) {
         const last = list[list.length - 1]
@@ -355,6 +398,7 @@ class ChatsStore {
     } catch {
       // Cache may still be initializing before wa:ready fires
     } finally {
+      if (session !== this.session) return
       this.loadingChats = false
       if (this.pendingReload) {
         this.pendingReload = false
@@ -366,8 +410,11 @@ class ChatsStore {
   async loadMoreChats(): Promise<void> {
     if (this.loadingChats || !this.hasMoreChats || !this.cursorId) return
     this.loadingChats = true
+    const session = this.session
+    const folder = this.showArchived
     try {
-      const next = await getChats(this.cursorTs, this.cursorId, CHAT_PAGE_SIZE)
+      const next = await getChats(this.cursorTs, this.cursorId, CHAT_PAGE_SIZE, folder)
+      if (session !== this.session || folder !== this.showArchived) return
       if (!next || next.length === 0) {
         this.hasMoreChats = false
         return
@@ -382,6 +429,7 @@ class ChatsStore {
     } catch {
       // Ignore transient load-more errors
     } finally {
+      if (session !== this.session) return
       this.loadingChats = false
       if (this.pendingReload) {
         this.pendingReload = false
@@ -390,7 +438,15 @@ class ChatsStore {
     }
   }
 
+  switchFolder(): void {
+    this.showArchived = !this.showArchived
+    this.hasMoreChats = false
+    void this.reloadChats()
+  }
+
   async selectChat(chatId: string): Promise<void> {
+    this.pendingIds.clear()
+    this.changes.clear()
     const token = ++this.selectToken
     const switched = this.activeChatId !== chatId
     this.activeChatId = chatId
@@ -413,6 +469,7 @@ class ChatsStore {
           selectedChat = fetched
           if (fetched.hidden) {
             await setChatHidden(chatId, false)
+            if (token !== this.selectToken) return
             selectedChat = store.Chat.createFrom({ ...fetched, hidden: false })
           }
           this.chats = [selectedChat, ...this.chats.filter((c) => c.id !== chatId)].sort(compareChats)
@@ -423,6 +480,7 @@ class ChatsStore {
     } else if (selectedChat.hidden) {
       try {
         await setChatHidden(chatId, false)
+        if (token !== this.selectToken) return
         this.chats = this.chats.map((c) =>
           c.id === chatId ? store.Chat.createFrom({ ...c, hidden: false }) : c,
         )
@@ -431,6 +489,7 @@ class ChatsStore {
       }
     }
 
+    if (token !== this.selectToken) return
     try {
       const msgs = await getMessages(chatId, 0, '', MSG_PAGE_SIZE)
       if (token !== this.selectToken) return
@@ -449,7 +508,8 @@ class ChatsStore {
         this.loadingChat = false
         if (this.pendingLiveChatId === chatId) {
           this.pendingLiveChatId = null
-          void this.handleIncomingMessage(chatId)
+          for (const id of this.pendingIds) void this.handleIncomingMessage(chatId, id)
+          this.pendingIds.clear()
         }
       }
     }
@@ -533,7 +593,7 @@ class ChatsStore {
     }
   }
 
-  sendText(text: string, explicitReplyId?: string): Promise<boolean> {
+  sendText(text: string, explicitReplyId?: string, preview = true): Promise<boolean> {
     const chatId = this.activeChatId
     const trimmed = text.trim()
     if (!chatId || !trimmed) return Promise.resolve(false)
@@ -542,16 +602,21 @@ class ChatsStore {
     const replyId = explicitReplyId ?? (reply?.id ?? '')
     this.sendError = null
 
+    const session = this.session
     const prev = this.sendQueues.get(chatId) ?? Promise.resolve()
     const task = prev.then(async (): Promise<boolean> => {
       try {
-        await sendMessage(chatId, trimmed, replyId)
+        if (session !== this.session) return false
+        const owner = this.selfJID || await getSelfJID()
+        if (!owner || session !== this.session) return false
+        await sendMessage(chatId, trimmed, replyId, owner, preview)
+        if (session !== this.session) return false
         if (this.activeChatId === chatId && reply && this.replyTo === reply) {
           this.replyTo = null
         }
         return true
       } catch (err) {
-        if (this.activeChatId === chatId) {
+        if (session === this.session && this.activeChatId === chatId) {
           this.sendError = err instanceof Error ? err.message : String(err)
         }
         return false
@@ -583,6 +648,7 @@ class ChatsStore {
   }
 
   async sendSticker(id: string, source: 'favorite' | 'own'): Promise<void> {
+    const session = this.session
     const chatId = this.activeChatId
     if (!chatId || this.uploadingMedia) return
     const reply = this.replyTo
@@ -591,15 +657,18 @@ class ChatsStore {
     try {
       const send = source === 'own' ? sendOwnSticker : sendFavoriteSticker
       await send(chatId, id, reply?.id ?? '')
+      if (session !== this.session) return
       if (this.activeChatId === chatId && this.replyTo === reply) this.replyTo = null
     } catch (err) {
+      if (session !== this.session) return
       if (this.activeChatId === chatId) this.sendError = String(err)
     } finally {
-      this.uploadingMedia = false
+      if (session === this.session) this.uploadingMedia = false
     }
   }
 
   async downloadMedia(chatId: string, messageId: string): Promise<void> {
+    const session = this.session
     const key = `${chatId}:${messageId}`
     if (key in this.mediaErrors) {
       const next = { ...this.mediaErrors }
@@ -609,6 +678,7 @@ class ChatsStore {
     try {
       await downloadMedia(chatId, messageId)
     } catch (err) {
+      if (session !== this.session) return
       this.mediaErrors = {
         ...this.mediaErrors,
         [key]: err instanceof Error ? err.message : String(err),
@@ -617,10 +687,12 @@ class ChatsStore {
   }
 
   async openMedia(chatId: string, messageId: string): Promise<void> {
+    const session = this.session
     const key = `${chatId}:${messageId}`
     try {
       await openMediaFile(chatId, messageId)
     } catch (err) {
+      if (session !== this.session) return
       this.mediaErrors = {
         ...this.mediaErrors,
         [key]: err instanceof Error ? err.message : String(err),
@@ -633,12 +705,14 @@ class ChatsStore {
     const chat = this.activeChat
     if (!chat || chat.unreadCount <= 0) return
 
+    const session = this.session
     const chatId = chat.id
     const unread = chat.unreadCount
     this.chats = this.chats.map((c) => (c.id === chatId ? { ...c, unreadCount: 0 } : c))
     try {
       await markChatRead(chatId)
     } catch {
+      if (session !== this.session) return
       // Restore the count so the next focus or open retries
       this.chats = this.chats.map((c) =>
         c.id === chatId && c.unreadCount === 0 ? { ...c, unreadCount: unread } : c,
@@ -662,32 +736,33 @@ class ChatsStore {
     }
   }
 
-  private async handleIncomingMessage(chatId: string): Promise<void> {
-    try {
-      const updated = await getChat(chatId)
-      if (updated) {
-        const rest = this.chats.filter((c) => c.id !== chatId)
-        this.chats = [updated, ...rest].sort(compareChats)
-      }
-    } catch {
-      // Ignore
-    }
-
+  private async handleIncomingMessage(chatId: string, id: string): Promise<void> {
+    const refresh = this.refreshChat(chatId)
     if (this.activeChatId !== chatId) return
     if (this.loadingChat) {
       this.pendingLiveChatId = chatId
+      this.pendingIds.add(id)
       return
     }
     const token = this.selectToken
-
+    const change = Symbol()
+    this.changes.set(id, change)
     try {
-      const latest = await getMessages(chatId, 0, '', MSG_PAGE_SIZE)
-      if (token !== this.selectToken || this.activeChatId !== chatId || !latest) return
-      this.mergeMessages(latest)
+      const affected = [id, ...this.messages.filter(m => m.replyToId === id).map(m => m.id)]
+      const rows = await Promise.all(affected.map(key => getMessage(chatId, key)))
+      if (token !== this.selectToken || this.changes.get(id) !== change) return
+      const incoming = rows.filter((row): row is store.Message => row !== null)
+      const removed = new Set(affected.filter((_, i) => !rows[i]))
+      if (removed.size) this.messages = this.messages.filter(m => !removed.has(m.id))
+      if ((!rows[0] || rows[0].deleted) && this.replyTo?.id === id) this.replyTo = null
+      this.mergeMessages(incoming)
       this.liveMessageSeq++
-      void this.markActiveChatRead()
+      await refresh
+      if (rows[0] && !rows[0].deleted && token === this.selectToken) void this.markActiveChatRead()
     } catch {
-      // Ignore
+      if (token === this.selectToken) void this.refreshActiveMessages()
+    } finally {
+      if (this.changes.get(id) === change) this.changes.delete(id)
     }
   }
 
@@ -764,8 +839,10 @@ class ChatsStore {
   }
 
   private async refreshSelfJID(): Promise<void> {
+    const session = this.session
     try {
       const [jid, ids] = await Promise.all([getSelfJID(), getSelfIDs()])
+      if (session !== this.session) return
       if (jid) this.selfJID = jid
       if (ids && ids.length > 0) this.selfIDs = ids
     } catch {
@@ -811,9 +888,13 @@ class ChatsStore {
   }
 
   private async refreshChat(chatId: string): Promise<void> {
+    const session = this.session
+    const revision = Symbol()
+    this.refreshes.set(chatId, revision)
     try {
       const updated = await getChat(chatId)
-      if (!updated) return
+      if (session !== this.session || !updated || this.refreshes.get(chatId) !== revision) return
+      if (this.chats.find(c => c.id === chatId)?.archived !== updated.archived) this.scheduleReload()
       if (updated.hidden) {
         this.chats = this.chats.filter((c) => c.id !== chatId)
         return
@@ -828,6 +909,8 @@ class ChatsStore {
       }
     } catch {
       // Ignore
+    } finally {
+      if (this.refreshes.get(chatId) === revision) this.refreshes.delete(chatId)
     }
   }
 
@@ -870,12 +953,14 @@ class ChatsStore {
   }
 
   async reactToMessage(msg: store.Message, emoji: string): Promise<void> {
+    const session = this.session
     const mine = (msg.reactions ?? []).find((r) => this.isOwnSender(r.senderJid))
     const nextEmoji = mine?.emoji === emoji ? '' : emoji
     const senderForTarget = msg.fromMe ? '' : msg.senderJid
     try {
       await apiSendReaction(msg.chatId, msg.id, senderForTarget, nextEmoji)
     } catch (err) {
+      if (session !== this.session) return
       const text = err instanceof Error ? err.message : String(err)
       this.sendError = text
       this.showToast(text, true)
@@ -883,8 +968,10 @@ class ChatsStore {
   }
 
   async deleteMessage(msg: store.Message, forEveryone: boolean): Promise<void> {
+    const session = this.session
     try {
       await apiDeleteMessage(msg.chatId, msg.id, forEveryone)
+      if (session !== this.session) return
       if (this.activeChatId === msg.chatId) {
         if (!forEveryone) {
           this.messages = this.messages.filter((m) => m.id !== msg.id)
@@ -896,9 +983,11 @@ class ChatsStore {
           )
         }
       }
-      await this.refreshChat(msg.chatId)
+      await this.handleIncomingMessage(msg.chatId, msg.id)
+      if (session !== this.session) return
       this.showToast(forEveryone ? 'Message deleted for everyone' : 'Message deleted for you')
     } catch (err) {
+      if (session !== this.session) return
       const text = err instanceof Error ? err.message : String(err)
       this.sendError = text
       this.showToast(text, true)
@@ -907,9 +996,11 @@ class ChatsStore {
 
   /** Returns the chats the message could not be sent to. */
   async forwardMessage(fromChatId: string, messageId: string, toChatIds: string[]): Promise<string[]> {
+    const session = this.session
     if (!fromChatId || !messageId || toChatIds.length === 0) return toChatIds
     try {
       const failed = await apiForwardMessage(fromChatId, messageId, toChatIds)
+      if (session !== this.session) return toChatIds
       if (failed.length > 0) {
         this.showToast(
           `Forwarded to ${toChatIds.length - failed.length} of ${toChatIds.length} chats. The failed ones are still selected.`,
@@ -922,6 +1013,7 @@ class ChatsStore {
       }
       return failed
     } catch (err) {
+      if (session !== this.session) return toChatIds
       const text = err instanceof Error ? err.message : String(err)
       this.showToast(text, true)
       return toChatIds
@@ -929,43 +1021,59 @@ class ChatsStore {
   }
 
   async togglePin(chat: store.Chat): Promise<void> {
+    const session = this.session
     const nextPinned = chat.pinned === 0
     try {
       await setChatPin(chat.id, nextPinned)
+      if (session !== this.session) return
       await this.refreshChat(chat.id)
+      if (session !== this.session) return
       this.showToast(nextPinned ? 'Chat pinned' : 'Chat unpinned')
     } catch (err) {
+      if (session !== this.session) return
       const text = err instanceof Error ? err.message : String(err)
       this.showToast(text, true)
     }
   }
 
   async toggleArchive(chat: store.Chat): Promise<void> {
+    const session = this.session
     const nextArchived = !chat.archived
     try {
       await setChatArchive(chat.id, nextArchived)
+      if (session !== this.session) return
       await this.refreshChat(chat.id)
+      if (session !== this.session) return
+      await this.reloadChats()
+      if (session !== this.session) return
       this.showToast(nextArchived ? 'Chat archived' : 'Chat unarchived')
     } catch (err) {
+      if (session !== this.session) return
       const text = err instanceof Error ? err.message : String(err)
       this.showToast(text, true)
     }
   }
 
   async setMute(chat: store.Chat, mute: boolean, durationSec = 0): Promise<void> {
+    const session = this.session
     try {
       await setChatMute(chat.id, mute, durationSec)
+      if (session !== this.session) return
       await this.refreshChat(chat.id)
+      if (session !== this.session) return
       this.showToast(mute ? 'Chat muted' : 'Chat unmuted')
     } catch (err) {
+      if (session !== this.session) return
       const text = err instanceof Error ? err.message : String(err)
       this.showToast(text, true)
     }
   }
 
   async hideChat(chat: store.Chat): Promise<void> {
+    const session = this.session
     try {
       await setChatHidden(chat.id, true)
+      if (session !== this.session) return
       this.chats = this.chats.filter((c) => c.id !== chat.id)
       if (this.activeChatId === chat.id) {
         this.activeChatId = null
@@ -974,35 +1082,44 @@ class ChatsStore {
       }
       this.showToast('Chat hidden from sidebar (search or new message will restore it)')
     } catch (err) {
+      if (session !== this.session) return
       const text = err instanceof Error ? err.message : String(err)
       this.showToast(text, true)
     }
   }
 
   async setCustomName(jid: string, name: string): Promise<void> {
+    const session = this.session
     try {
       await apiSetCustomName(jid, name)
+      if (session !== this.session) return
       await this.refreshChat(jid)
+      if (session !== this.session) return
       if (this.activeChatId) {
         void this.refreshActiveMessages()
       }
       this.showToast(name.trim() ? 'Local name updated' : 'Local name reset')
     } catch (err) {
+      if (session !== this.session) return
       const text = err instanceof Error ? err.message : String(err)
       this.showToast(text, true)
     }
   }
 
   async pickCustomAvatar(jid: string): Promise<boolean> {
+    const session = this.session
     try {
       const changed = await apiPickCustomAvatar(jid)
+      if (session !== this.session) return false
       if (changed) {
         this.bumpAvatarVersion(jid)
         await this.refreshChat(jid)
+        if (session !== this.session) return false
         this.showToast('Local avatar updated')
       }
       return changed
     } catch (err) {
+      if (session !== this.session) return false
       const text = err instanceof Error ? err.message : String(err)
       this.showToast(text, true)
       return false
@@ -1010,12 +1127,16 @@ class ChatsStore {
   }
 
   async clearCustomAvatar(jid: string): Promise<void> {
+    const session = this.session
     try {
       await apiClearCustomAvatar(jid)
+      if (session !== this.session) return
       this.bumpAvatarVersion(jid)
       await this.refreshChat(jid)
+      if (session !== this.session) return
       this.showToast('Local avatar reset')
     } catch (err) {
+      if (session !== this.session) return
       const text = err instanceof Error ? err.message : String(err)
       this.showToast(text, true)
     }

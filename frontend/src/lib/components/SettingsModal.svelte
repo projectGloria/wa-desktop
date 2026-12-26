@@ -119,8 +119,8 @@
 
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-title">Load link previews automatically</div>
-            <div class="setting-desc">Linked sites in received messages can see your IP address and when you viewed them</div>
+            <div class="setting-title">Show link previews</div>
+            <div class="setting-desc">Linked sites can see your IP address when a message with their link appears. Turn off to load previews one by one.</div>
           </div>
           <label class="toggle">
             <input

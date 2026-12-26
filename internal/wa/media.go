@@ -177,6 +177,14 @@ func (m *Manager) sendMedia(ctx context.Context, chatID, filePath, origName, cap
 		return store.Message{}, errors.New("not connected to WhatsApp")
 	}
 
+	ctx, done, err := m.beginWork(ctx, cli)
+	if err != nil {
+		return store.Message{}, err
+	}
+	defer done()
+	if prepared != nil && prepared.owner != canonicalJID(*cli.Store.ID) {
+		return store.Message{}, errors.New("attachment account changed")
+	}
 	toJID, err := types.ParseJID(chatID)
 	if err != nil {
 		return store.Message{}, fmt.Errorf("invalid chat jid: %w", err)
@@ -281,6 +289,11 @@ func (m *Manager) sendMedia(ctx context.Context, chatID, filePath, origName, cap
 		}
 	}
 
+	ctxInfo, err = m.applyTimer(ctx, &localMsg, ctxInfo)
+	if err != nil {
+		return store.Message{}, err
+	}
+	ctxInfo = m.applyMentions(ctx, cli, toJID, caption, ctxInfo)
 	waMsg, preview := buildOutgoingMediaMessage(msgType, mimeType, origName, caption, upResp, ctxInfo)
 
 	if kind == "voice" {
@@ -340,6 +353,9 @@ func (m *Manager) sendMedia(ctx context.Context, chatID, filePath, origName, cap
 		if err := m.cache.UpsertMessage(ctx, localMsg, mediaRec, isGroup, preview); err != nil {
 			log.Printf("wa: persist optimistic media message failed: %v", err)
 		}
+	}
+	if m.cb.OnMediaSaved != nil {
+		m.cb.OnMediaSaved()
 	}
 	if m.cb.OnMessage != nil {
 		m.cb.OnMessage(MessageEvent{ChatID: canonChat, MessageID: msgID})

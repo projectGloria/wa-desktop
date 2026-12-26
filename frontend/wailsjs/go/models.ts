@@ -115,6 +115,8 @@ export namespace store {
 	    imageUrl?: string;
 	    hasImage?: boolean;
 	    fetchedAt: number;
+	    imageWidth?: number;
+	    imageHeight?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new LinkPreview(source);
@@ -130,6 +132,8 @@ export namespace store {
 	        this.imageUrl = source["imageUrl"];
 	        this.hasImage = source["hasImage"];
 	        this.fetchedAt = source["fetchedAt"];
+	        this.imageWidth = source["imageWidth"];
+	        this.imageHeight = source["imageHeight"];
 	    }
 	}
 	export class Reaction {

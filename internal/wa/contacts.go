@@ -74,7 +74,11 @@ func (m *Manager) syncContactsFromStore(cli *whatsmeow.Client) {
 	m.contactSyncMu.Lock()
 	defer m.contactSyncMu.Unlock()
 
-	ctx := m.getSessionCtx()
+	ctx, done, err := m.beginWork(context.Background(), cli)
+	if err != nil {
+		return
+	}
+	defer done()
 	if ctx.Err() != nil {
 		return
 	}

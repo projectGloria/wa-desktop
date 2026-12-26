@@ -13,6 +13,8 @@
     more: 'M12 5.5v.1M12 12v.1M12 18.5v.1',
     edit: 'M4.5 19.5l1-4.5L15.5 5l3.5 3.5L9 18.5Z',
     file: 'M6.5 3.5h7l4 4v13h-11ZM13.5 3.5v4h4',
+    copy: 'M9 8.5h10.5V20H9ZM15 8.5V4.5H4.5V16H9',
+    check: 'M5 12.5l4.5 4.5L19 7.5',
     down: 'M12 5v13M6.5 12.5 12 18l5.5-5.5',
   }
   export type IconName = keyof typeof PATHS

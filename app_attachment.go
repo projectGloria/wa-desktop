@@ -57,12 +57,16 @@ func (a *App) handleAttachment(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Upload is still in progress", 409)
 			return
 		}
-		if !a.attachments.CompareAndDelete(id, d) || d.ctx.Err() != nil {
+		if !a.attachments.CompareAndDelete(id, d) {
 			http.Error(w, "Attachment is no longer available", 410)
 			return
 		}
 		defer os.Remove(d.path)
 		defer d.cancel()
+		if d.ctx.Err() != nil {
+			http.Error(w, "Attachment canceled", 410)
+			return
+		}
 		mgr, err := a.manager()
 		if err != nil {
 			http.Error(w, err.Error(), 503)

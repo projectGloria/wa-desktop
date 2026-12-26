@@ -98,7 +98,9 @@ class ConnectionStore {
     if (this.statsInFlight) return
     this.statsInFlight = true
     try {
-      this.stats = await getCacheStats()
+      const revision = this.statusRevision
+      const stats = await getCacheStats()
+      if (revision === this.statusRevision && this.status.state !== 'logged_out') this.stats = stats
     } catch {
       // Cache may still be initializing during very early startup
     } finally {

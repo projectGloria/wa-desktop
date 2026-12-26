@@ -764,7 +764,12 @@ func (m *Manager) syncChatSettingsFromStore(cli *whatsmeow.Client, fetchRemote b
 	}
 	m.chatSettingsSyncMu.Lock()
 	defer m.chatSettingsSyncMu.Unlock()
-	ctx, cancel := context.WithTimeout(m.getSessionCtx(), 25*time.Second)
+	session, done, err := m.beginWork(context.Background(), cli)
+	if err != nil {
+		return
+	}
+	defer done()
+	ctx, cancel := context.WithTimeout(session, 25*time.Second)
 	defer cancel()
 
 	if fetchRemote && cli.IsConnected() {
@@ -862,6 +867,9 @@ func (m *Manager) handleReactionMessage(ctx context.Context, evt *events.Message
 	chatID := canonicalJID(evt.Info.Chat)
 	for _, cand := range m.chatIDCandidatesWithAlt(ctx, cli, evt.Info.Chat, altChat) {
 		if msg, gErr := m.cache.GetMessage(ctx, cand, targetID); gErr == nil && msg != nil {
+			if msg.Deleted {
+				return
+			}
 			chatID = cand
 			break
 		}
@@ -925,7 +933,15 @@ func (m *Manager) handleRevokeMessage(ctx context.Context, evt *events.Message, 
 			continue
 		}
 		// Group admins may delete other members' messages. The lookup can hit the network.
+		m.mu.Lock()
+		if m.closed || m.client != cli {
+			m.mu.Unlock()
+			return
+		}
+		m.jobs.Add(1)
+		m.mu.Unlock()
 		go func() {
+			defer m.jobs.Done()
 			lookupCtx, cancel := context.WithTimeout(m.getSessionCtx(), groupLookupTimeout)
 			defer cancel()
 			admin, err := m.isGroupAdmin(lookupCtx, cli, evt)
@@ -1013,6 +1029,11 @@ func (m *Manager) ForwardMessage(ctx context.Context, fromChatID, messageID stri
 		return nil, errors.New("not connected to WhatsApp")
 	}
 
+	ctx, done, err := m.beginWork(ctx, cli)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	src, err := m.cache.GetMessage(ctx, fromChatID, messageID)
 	if err != nil {
 		return nil, err
@@ -1032,7 +1053,7 @@ func (m *Manager) ForwardMessage(ctx context.Context, fromChatID, messageID stri
 			return nil, errors.New("cannot forward empty message")
 		}
 		selfJID := canonicalJID(*cli.Store.ID)
-		waMsg := m.buildOutgoingTextMessage(ctx, text, fwdCtx)
+
 		return forwardEach(toChatIDs, func(targetID string) error {
 			toJID, pErr := types.ParseJID(targetID)
 			if pErr != nil {
@@ -1051,6 +1072,11 @@ func (m *Manager) ForwardMessage(ctx context.Context, fromChatID, messageID stri
 				Body:      text,
 				Status:    "pending",
 			}
+			info, err := m.applyTimer(ctx, &localMsg, fwdCtx)
+			if err != nil {
+				return err
+			}
+			waMsg := m.buildOutgoingTextMessage(ctx, text, info, true)
 			if err := m.cache.UpsertMessage(ctx, localMsg, nil, toJID.Server == types.GroupServer, truncatePreview(text)); err != nil {
 				log.Printf("wa: persist forwarded message failed: %v", err)
 			}

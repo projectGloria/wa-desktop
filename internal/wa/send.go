@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,7 +29,7 @@ type TypingEvent struct {
 
 // SendText persists an optimistic outgoing text message (optionally replying to replyToID),
 // sends it over WhatsApp, and updates its delivery status.
-func (m *Manager) SendText(ctx context.Context, chatID, text, replyToID string) (store.Message, error) {
+func (m *Manager) SendText(ctx context.Context, chatID, text, replyToID, owner string, preview bool) (store.Message, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return store.Message{}, errors.New("message text is empty")
@@ -50,6 +51,14 @@ func (m *Manager) SendText(ctx context.Context, chatID, text, replyToID string) 
 	canonChat := canonicalJID(toJID)
 	now := m.nextOutgoingTS(ctx, canonChat)
 	selfJID := canonicalJID(*cli.Store.ID)
+	if owner == "" || selfJID != owner {
+		return store.Message{}, errors.New("account changed")
+	}
+	ctx, done, err := m.beginWork(ctx, cli)
+	if err != nil {
+		return store.Message{}, err
+	}
+	defer done()
 
 	localMsg := store.Message{
 		ID:        msgID,
@@ -67,6 +76,11 @@ func (m *Manager) SendText(ctx context.Context, chatID, text, replyToID string) 
 		return store.Message{}, err
 	}
 
+	ctxInfo, err = m.applyTimer(ctx, &localMsg, ctxInfo)
+	if err != nil {
+		return store.Message{}, err
+	}
+	ctxInfo = m.applyMentions(ctx, cli, toJID, text, ctxInfo)
 	if m.cache != nil {
 		isGroup := toJID.Server == types.GroupServer
 		if err := m.cache.UpsertMessage(ctx, localMsg, nil, isGroup, truncatePreview(text)); err != nil {
@@ -77,7 +91,7 @@ func (m *Manager) SendText(ctx context.Context, chatID, text, replyToID string) 
 		m.cb.OnMessage(MessageEvent{ChatID: localMsg.ChatID, MessageID: localMsg.ID})
 	}
 
-	waMsg := m.buildOutgoingTextMessage(ctx, text, ctxInfo)
+	waMsg := m.buildOutgoingTextMessage(ctx, text, ctxInfo, preview)
 
 	resp, err := cli.SendMessage(ctx, toJID, waMsg, whatsmeow.SendRequestExtra{ID: types.MessageID(msgID)})
 	if err != nil {
@@ -171,12 +185,11 @@ func (m *Manager) MarkChatRead(ctx context.Context, chatID string) error {
 		return fmt.Errorf("invalid chat jid: %w", parseErr)
 	}
 
-	limit := ch.UnreadCount
-	if limit > 50 {
-		limit = 50
+	incoming, listErr := m.cache.ListRecentIncoming(ctx, chatID, ch.UnreadCount)
+	if listErr != nil {
+		return listErr
 	}
-	incoming, listErr := m.cache.ListRecentIncoming(ctx, chatID, limit)
-	if listErr == nil && len(incoming) > 0 {
+	if len(incoming) > 0 {
 		// Group by sender JID as required by whatsmeow.Client.MarkRead for groups.
 		bySender := make(map[string][]types.MessageID)
 		for _, msg := range incoming {
@@ -187,34 +200,32 @@ func (m *Manager) MarkChatRead(ctx context.Context, chatID string) error {
 			var senderJID types.JID
 			if chatJID.Server == types.GroupServer {
 				if senderStr == "" {
-					continue
+					return errors.New("missing group sender")
 				}
 				var sErr error
 				senderJID, sErr = types.ParseJID(senderStr)
 				if sErr != nil {
-					continue
+					return sErr
 				}
 			}
-			if err := cli.MarkRead(ctx, ids, now, chatJID, senderJID); err != nil {
-				log.Printf("wa: mark read failed (chat=%s): %v", chatID, err)
-				return fmt.Errorf("mark read: %w", err)
+			for batch := range slices.Chunk(ids, 50) {
+				if err := cli.MarkRead(ctx, batch, now, chatJID, senderJID); err != nil {
+					log.Printf("wa: mark read failed (chat=%s): %v", chatID, err)
+					return fmt.Errorf("mark read: %w", err)
+				}
 			}
 		}
 	}
-
-	if latest, lErr := m.cache.GetChat(ctx, chatID); lErr == nil && latest != nil && ch.LastMessageID != "" && latest.LastMessageID != ch.LastMessageID {
-		return nil
-	}
-	return m.cache.MarkChatRead(ctx, chatID)
+	return m.cache.MarkReadThrough(ctx, ch)
 }
 
 var sendURLRe = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s<>"'\)\]]+`)
 
-func (m *Manager) buildOutgoingTextMessage(ctx context.Context, text string, ctxInfo *waE2E.ContextInfo) *waE2E.Message {
+func (m *Manager) buildOutgoingTextMessage(ctx context.Context, text string, ctxInfo *waE2E.ContextInfo, preview bool) *waE2E.Message {
 	rawURL := strings.TrimRight(sendURLRe.FindString(text), ".,;:!?")
 	var lp *store.LinkPreview
 	var thumb []byte
-	if rawURL != "" && m.cb.FetchLinkPreview != nil {
+	if preview && rawURL != "" && m.cb.FetchLinkPreview != nil {
 		lpCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		lp, thumb = m.cb.FetchLinkPreview(lpCtx, rawURL)
 		cancel()
@@ -243,4 +254,77 @@ func (m *Manager) buildOutgoingTextMessage(ctx context.Context, text string, ctx
 		}}
 	}
 	return &waE2E.Message{Conversation: proto.String(text)}
+}
+
+func (m *Manager) applyTimer(ctx context.Context, msg *store.Message, info *waE2E.ContextInfo) (*waE2E.ContextInfo, error) {
+	if m.cache == nil {
+		return info, nil
+	}
+	seconds, changed, err := m.cache.Timer(ctx, msg.ChatID)
+	if err != nil || seconds == 0 {
+		return info, err
+	}
+	if info == nil {
+		info = &waE2E.ContextInfo{}
+	} else {
+		info = proto.Clone(info).(*waE2E.ContextInfo)
+	}
+	info.Expiration = proto.Uint32(seconds)
+	if changed > 0 {
+		info.EphemeralSettingTimestamp = proto.Int64(changed)
+	}
+	msg.ExpiresAt = time.Now().Unix() + int64(seconds)
+	return info, nil
+}
+
+func (m *Manager) applyMentions(ctx context.Context, cli *whatsmeow.Client, toJID types.JID, text string, info *waE2E.ContextInfo) *waE2E.ContextInfo {
+	if toJID.Server != types.GroupServer || !strings.Contains(text, "@") {
+		return info
+	}
+	matches := mentionTokenRe.FindAllStringSubmatch(text, -1)
+	if len(matches) == 0 {
+		return info
+	}
+	participants, err := m.groupParticipants(ctx, cli, toJID)
+	if err != nil || len(participants) == 0 {
+		return info
+	}
+	byUser := make(map[string]string, len(participants)*2)
+	for _, p := range participants {
+		canon := canonicalJID(p.JID)
+		if canon == "" {
+			continue
+		}
+		if p.JID.User != "" {
+			byUser[p.JID.User] = canon
+		}
+		if p.PhoneNumber.User != "" {
+			if _, ok := byUser[p.PhoneNumber.User]; !ok {
+				byUser[p.PhoneNumber.User] = canon
+			}
+		}
+		if p.LID.User != "" {
+			if _, ok := byUser[p.LID.User]; !ok {
+				byUser[p.LID.User] = canon
+			}
+		}
+	}
+	seen := make(map[string]bool, len(matches))
+	var mentioned []string
+	for _, match := range matches {
+		if jid := byUser[match[1]]; jid != "" && !seen[jid] {
+			seen[jid] = true
+			mentioned = append(mentioned, jid)
+		}
+	}
+	if len(mentioned) == 0 {
+		return info
+	}
+	if info == nil {
+		info = &waE2E.ContextInfo{}
+	} else {
+		info = proto.Clone(info).(*waE2E.ContextInfo)
+	}
+	info.MentionedJID = mentioned
+	return info
 }

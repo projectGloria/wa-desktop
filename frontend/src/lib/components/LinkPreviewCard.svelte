@@ -1,11 +1,5 @@
-<script module lang="ts">
-  import type { store } from '../../../wailsjs/go/models'
-
-  const MAX_LINK_PREVIEW_CACHE = 200
-  const previewCache = new Map<string, store.LinkPreview>()
-</script>
-
 <script lang="ts">
+  import type { store } from '../../../wailsjs/go/models'
   import { untrack } from 'svelte'
   import { fetchLinkPreview, getCachedLinkPreview, linkThumbUrl, openExternalURL } from '../api/wa'
   import { settingsStore } from '../stores/settings.svelte'
@@ -40,11 +34,6 @@
     try {
       const res = await (useNetwork ? fetchLinkPreview(target) : getCachedLinkPreview(target))
       if (res && url === target) {
-        if (!previewCache.has(target) && previewCache.size >= MAX_LINK_PREVIEW_CACHE) {
-          const oldestKey = previewCache.keys().next().value
-          if (oldestKey !== undefined) previewCache.delete(oldestKey)
-        }
-        previewCache.set(target, res)
         preview = res
         onLoaded?.()
       } else if (url === target) {
@@ -64,12 +53,6 @@
       preview = null
       return
     }
-    const cached = previewCache.get(target)
-    if (cached) {
-      preview = cached
-      thumbFailed = false
-      return
-    }
     untrack(() => {
       preview = null
       thumbFailed = false
@@ -82,21 +65,35 @@
   let description = $derived(preview?.description || '')
   let siteName = $derived(preview?.siteName || domain)
   let thumbSrc = $derived(
-    preview?.hasImage && !thumbFailed ? linkThumbUrl(preview.url || url) : '',
+    preview?.hasImage && !thumbFailed ? linkThumbUrl(preview.url || url, preview.fetchedAt) : '',
   )
+  // The card takes the shape of the picture, so nothing gets cut off.
+  let shape = $derived.by(() => {
+    const [w, h] = [preview?.imageWidth ?? 0, preview?.imageHeight ?? 0]
+    // Until the size is known, expect a tall picture for Shorts and a wide one otherwise.
+    const ratio = w && h ? w / h : /youtube\.com\/shorts\//i.test(url) ? 9 / 16 : 16 / 9
+    const kind = ratio < 0.7 ? 'tall' : ratio < 1.2 ? 'square' : 'wide'
+    // Profile pictures and logos sit beside the text instead of being blown up.
+    const small = w > 0 && w <= 400 && h <= 400 && kind === 'square'
+    return { ratio: Math.min(2.6, Math.max(0.5, ratio)), kind, small }
+  })
 </script>
 
 {#if preview || autoLoad || settingsStore.linkPreviews}
 <button
   type="button"
   class="link-card"
-  class:compact
-  onclick={() => void openExternalURL(preview?.url || url)}
-  title={preview?.url || url}
+  class:compact={compact || (shape.small && thumbSrc !== '')}
+  class:composer={compact}
+  class:tall={!compact && shape.kind === 'tall'}
+  class:square={!compact && shape.kind === 'square'}
+  onclick={() => void openExternalURL(url)}
+  title={url}
 >
   {#if thumbSrc}
     <img
       class="link-thumb"
+      style:aspect-ratio={compact || shape.small ? null : shape.ratio}
       src={thumbSrc}
       alt={title}
       loading="lazy"
@@ -151,13 +148,14 @@
   }
 
   .link-card {
-    margin-top: 6px;
+    margin-top: 4px;
     width: 100%;
-    max-width: 340px;
+    /* Fills the bubble without a long title widening it. */
+    contain: inline-size;
     display: flex;
     flex-direction: column;
     text-align: left;
-    border-radius: 8px;
+    border-radius: 7px;
     overflow: hidden;
     background-color: var(--tint);
     border: 1px solid var(--tint);
@@ -172,16 +170,22 @@
   .link-card.compact {
     flex-direction: row;
     align-items: center;
-    max-width: 100%;
+  }
+
+  .link-card.composer {
     margin-top: 0;
   }
 
   .link-thumb {
     width: 100%;
-    max-height: 170px;
+    max-height: 196px;
     object-fit: cover;
     display: block;
     background-color: var(--tint-strong);
+  }
+
+  .link-card.tall .link-thumb {
+    max-height: 300px;
   }
 
   .link-card.compact .link-thumb {
@@ -190,8 +194,16 @@
     flex-shrink: 0;
   }
 
+  .link-card.compact:not(.composer) .link-thumb {
+    align-self: flex-start;
+    width: 72px;
+    height: 72px;
+    margin: 10px 0 10px 10px;
+    border-radius: 6px;
+  }
+
   .link-meta {
-    padding: 8px 10px;
+    padding: 7px 9px;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -222,8 +234,8 @@
     font-size: 12px;
     color: var(--text-secondary);
     display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
     -webkit-box-orient: vertical;
     overflow: hidden;
   }

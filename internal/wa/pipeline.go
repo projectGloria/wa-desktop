@@ -48,7 +48,7 @@ func (m *Manager) handleMessage(evt *events.Message) {
 	if m.cache == nil || evt == nil || shouldIgnoreChat(evt.Info.Chat) {
 		return
 	}
-	ctx := context.Background()
+	ctx := m.getSessionCtx()
 
 	m.mu.Lock()
 	cli := m.client
@@ -65,6 +65,24 @@ func (m *Manager) handleMessage(evt *events.Message) {
 	if evt.Message != nil {
 		if rxn := evt.Message.GetReactionMessage(); rxn != nil {
 			m.handleReactionMessage(ctx, evt, rxn)
+			return
+		}
+		if pm := evt.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waE2E.ProtocolMessage_EPHEMERAL_SETTING {
+			changed := pm.GetEphemeralSettingTimestamp()
+			if changed <= 0 {
+				changed = evt.Info.Timestamp.Unix()
+			}
+			alt := evt.Info.SenderAlt
+			if evt.Info.IsFromMe {
+				alt = evt.Info.RecipientAlt
+			}
+			if evt.Info.IsGroup {
+				alt = types.EmptyJID
+			}
+			chat := m.resolveCanonicalChatID(ctx, cli, evt.Info.Chat, alt)
+			if err := m.cache.SetTimer(ctx, chat, pm.GetEphemeralExpiration(), changed); err != nil {
+				log.Printf("wa: save disappearing timer: %v", err)
+			}
 			return
 		}
 		if pm := evt.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waE2E.ProtocolMessage_REVOKE {
@@ -99,6 +117,9 @@ func (m *Manager) handleMessage(evt *events.Message) {
 			msg.SenderJID = resolvedSender
 		}
 	}
+	if gone, err := m.cache.Suppressed(ctx, msg.ChatID, msg.ID); err != nil || gone {
+		return
+	}
 	existing, err := m.cache.GetMessage(ctx, msg.ChatID, msg.ID)
 	if err != nil {
 		log.Printf("wa: check existing message failed (chat=%s): %v", msg.ChatID, err)
@@ -115,9 +136,11 @@ func (m *Manager) handleMessage(evt *events.Message) {
 			media.ThumbPath = tp
 		}
 	}
-	if msg.ReplyToID != "" && m.cb.SaveThumbnail != nil {
+	if msg.ReplyToID != "" && msg.ExpiresAt == 0 && m.cb.SaveThumbnail != nil {
 		if qThumb := extractMessageQuotedThumb(evt.Message); len(qThumb) > 0 {
-			_, _ = m.cb.SaveThumbnail(msg.ChatID, "quote:"+msg.ID, qThumb)
+			if allowed, err := m.cache.CanCacheQuote(ctx, msg.ChatID, msg.ReplyToID); err == nil && allowed {
+				_, _ = m.cb.SaveThumbnail(msg.ChatID, "quote:"+msg.ID, qThumb)
+			}
 		}
 	}
 
@@ -246,6 +269,11 @@ func (m *Manager) processHistorySync(ctx context.Context, cli *whatsmeow.Client,
 		if chatID == "" {
 			chatID = canonicalJID(chatJID)
 		}
+		if conv.EphemeralExpiration != nil {
+			if err := m.cache.SetTimer(ctx, chatID, conv.GetEphemeralExpiration(), conv.GetEphemeralSettingTimestamp()); err != nil {
+				return err
+			}
+		}
 		name := conv.GetName()
 		if name == "" {
 			name = conv.GetDisplayName()
@@ -298,11 +326,19 @@ func (m *Manager) processHistorySync(ctx context.Context, cli *whatsmeow.Client,
 					})
 				}
 			}
+			parsedEvt.SourceWebMsg = webMsg
 			msg, media, thumb, preview, ok := parseMessageEvent(parsedEvt)
 			if !ok {
 				continue
 			}
 			msg.ChatID = chatID
+			if media != nil && len(thumb) > 0 {
+				if gone, err := m.cache.Suppressed(ctx, chatID, msg.ID); err != nil {
+					return err
+				} else if gone {
+					continue
+				}
+			}
 			if msg.FromMe {
 				msg.Status = historyStatus(webMsg)
 			}
@@ -322,9 +358,7 @@ func (m *Manager) processHistorySync(ctx context.Context, cli *whatsmeow.Client,
 			}
 			if msg.Timestamp >= latestMsgTS {
 				latestMsgTS = msg.Timestamp
-				if msg.Timestamp > ch.LastMessageTS {
-					ch.LastMessageTS = msg.Timestamp
-				}
+				ch.LastMessageTS = msg.Timestamp
 				ch.LastMessageID = msg.ID
 				if msg.Deleted {
 					ch.LastMessagePreview = "This message was deleted"
@@ -530,6 +564,11 @@ func (m *Manager) handleMarkChatAsRead(evt *events.MarkChatAsRead) {
 }
 
 func (m *Manager) handleGroupInfoEvent(evt *events.GroupInfo) {
+	if m.cache != nil && evt != nil && evt.Ephemeral != nil {
+		if err := m.cache.SetTimer(m.getSessionCtx(), canonicalJID(evt.JID), evt.Ephemeral.DisappearingTimer, evt.Timestamp.Unix()); err != nil {
+			log.Printf("wa: save group timer: %v", err)
+		}
+	}
 	if m.cache == nil || evt == nil || evt.Name == nil || evt.Name.Name == "" || shouldIgnoreChat(evt.JID) {
 		return
 	}

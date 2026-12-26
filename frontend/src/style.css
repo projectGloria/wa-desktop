@@ -183,6 +183,13 @@ progress {
   accent-color: var(--accent);
 }
 
+/* Set by the dragScroll action while the pointer is dragging. */
+.drag-scrolling,
+.drag-scrolling * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

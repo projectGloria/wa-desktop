@@ -15,6 +15,9 @@ func (s *Store) UpsertMessage(ctx context.Context, msg Message, media *MediaReco
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if suppressed, err := isRemoved(ctx, tx, msg.ChatID, msg.ID); err != nil || suppressed {
+		return err
+	}
 	inserted, err := upsertMessageTx(ctx, tx, msg)
 	if err != nil {
 		return err
@@ -50,6 +53,9 @@ ON CONFLICT(id) DO UPDATE SET
 		return fmt.Errorf("upsert chat for message: %w", err)
 	}
 
+	if err := repairSummary(ctx, tx, msg.ChatID); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -99,7 +105,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
 	is_group = CASE WHEN excluded.is_group = 1 THEN 1 ELSE chats.is_group END,
-	unread_count = CASE WHEN chats.unread_count = 0 AND excluded.unread_count > 0 THEN excluded.unread_count ELSE chats.unread_count END,
+	unread_count = CASE WHEN chats.unread_count = 0 AND excluded.unread_count > 0 AND excluded.last_message_ts > chats.read_through AND excluded.last_message_ts >= chats.last_message_ts THEN excluded.unread_count ELSE chats.unread_count END,
 	last_message_id = CASE WHEN excluded.last_message_id != '' AND excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_id ELSE chats.last_message_id END,
 	last_message_preview = CASE WHEN excluded.last_message_id != '' AND excluded.last_message_ts >= chats.last_message_ts AND excluded.last_message_preview != '' THEN excluded.last_message_preview ELSE chats.last_message_preview END,
 	last_message_ts = CASE WHEN excluded.last_message_id != '' OR chats.last_message_id = '' THEN MAX(chats.last_message_ts, excluded.last_message_ts) ELSE chats.last_message_ts END,
@@ -113,6 +119,14 @@ ON CONFLICT(id) DO UPDATE SET
 		for _, ch := range chats {
 			if ch.ID == "" {
 				continue
+			}
+			if gone, err := isRemoved(ctx, tx, ch.ID, ch.LastMessageID); err != nil {
+				return err
+			} else if gone {
+				ch.LastMessageID = ""
+				ch.LastMessagePreview = ""
+				ch.LastMessageTS = 0
+				ch.UnreadCount = 0
 			}
 			if _, err := stmt.ExecContext(
 				ctx, ch.ID, ch.Name, boolToInt(ch.IsGroup), ch.UnreadCount,
@@ -138,7 +152,7 @@ ON CONFLICT(id) DO UPDATE SET
 			if _, err := stmt.ExecContext(
 				ctx, m.ID, m.ChatID, m.SenderJID, boolToInt(m.FromMe), m.Timestamp,
 				m.Type, m.Body, m.ReplyToID, m.ReplyToSender, m.ReplyToPreview,
-				m.Status, boolToInt(m.Edited), boolToInt(m.Deleted),
+				m.Status, boolToInt(m.Edited), boolToInt(m.Deleted), m.ExpiresAt,
 			); err != nil {
 				_ = stmt.Close()
 				return fmt.Errorf("exec message batch: %w", err)
@@ -164,6 +178,11 @@ ON CONFLICT(id) DO UPDATE SET
 		_ = stmt.Close()
 	}
 
+	for _, ch := range chats {
+		if err := repairSummary(ctx, tx, ch.ID); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -215,7 +234,7 @@ WHERE chat_id = ? AND id = ? AND from_me = 1 AND (
 
 // MarkChatRead resets the unread counter for a chat.
 func (s *Store) MarkChatRead(ctx context.Context, chatID string) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE chats SET unread_count = 0 WHERE id = ?;", chatID)
+	_, err := s.db.ExecContext(ctx, "UPDATE chats SET unread_count = 0,read_through=MAX(read_through,last_message_ts) WHERE id = ?;", chatID)
 	if err != nil {
 		return fmt.Errorf("mark chat read: %w", err)
 	}
@@ -350,11 +369,12 @@ const messageUpsertSQL = `
 INSERT INTO messages (
 	id, chat_id, sender_jid, from_me, timestamp,
 	msg_type, body, reply_to_id, reply_to_sender, reply_to_preview,
-	status, edited, deleted
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	status, edited, deleted, expires_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(chat_id, id) DO UPDATE SET
-	body = CASE
-		WHEN messages.deleted = 1 OR excluded.deleted = 1 THEN ''
+	expires_at=CASE WHEN messages.expires_at=0 THEN excluded.expires_at WHEN excluded.expires_at=0 THEN messages.expires_at ELSE MIN(messages.expires_at,excluded.expires_at) END,
+ body = CASE
+ WHEN messages.deleted = 1 OR excluded.deleted = 1 THEN ''
 		WHEN excluded.edited = 1 OR messages.body = '' THEN excluded.body
 		ELSE messages.body
 	END,
@@ -421,7 +441,7 @@ func upsertMessageTx(ctx context.Context, tx *sql.Tx, m Message) (bool, error) {
 		ctx, messageUpsertSQL,
 		m.ID, m.ChatID, m.SenderJID, boolToInt(m.FromMe), m.Timestamp,
 		m.Type, m.Body, m.ReplyToID, m.ReplyToSender, m.ReplyToPreview,
-		m.Status, boolToInt(m.Edited), boolToInt(m.Deleted),
+		m.Status, boolToInt(m.Edited), boolToInt(m.Deleted), m.ExpiresAt,
 	); err != nil {
 		return false, fmt.Errorf("upsert message: %w", err)
 	}
@@ -464,7 +484,7 @@ func (s *Store) UpsertReactionsBatch(ctx context.Context, reactions []HistoryRea
 
 	stmt, err := tx.PrepareContext(ctx, `
 INSERT INTO reactions (chat_id, message_id, sender_jid, emoji, timestamp)
-VALUES (?, ?, ?, ?, ?)
+SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM messages WHERE chat_id=? AND id=? AND deleted=0)
 ON CONFLICT(chat_id, message_id, sender_jid) DO UPDATE SET
 	emoji = excluded.emoji,
 	timestamp = excluded.timestamp
@@ -479,7 +499,7 @@ WHERE excluded.timestamp >= reactions.timestamp;
 		if r.ChatID == "" || r.MessageID == "" || r.SenderJID == "" || r.Emoji == "" {
 			continue
 		}
-		if _, err := stmt.ExecContext(ctx, r.ChatID, r.MessageID, r.SenderJID, r.Emoji, r.Timestamp); err != nil {
+		if _, err := stmt.ExecContext(ctx, r.ChatID, r.MessageID, r.SenderJID, r.Emoji, r.Timestamp, r.ChatID, r.MessageID); err != nil {
 			return fmt.Errorf("exec reactions batch: %w", err)
 		}
 	}

@@ -5,6 +5,8 @@ import {store} from '../models';
 import {wa} from '../models';
 import {main} from '../models';
 
+export function ArchivedCount():Promise<number>;
+
 export function ClearCustomAvatar(arg1:string):Promise<void>;
 
 export function ClearMediaCache():Promise<media.CacheStats>;
@@ -25,7 +27,7 @@ export function GetCachedLinkPreview(arg1:string):Promise<store.LinkPreview>;
 
 export function GetChat(arg1:string):Promise<store.Chat>;
 
-export function GetChats(arg1:number,arg2:string,arg3:number):Promise<Array<store.Chat>>;
+export function GetChats(arg1:number,arg2:string,arg3:number,arg4:boolean):Promise<Array<store.Chat>>;
 
 export function GetConnectionStatus():Promise<wa.Status>;
 
@@ -38,6 +40,8 @@ export function GetCurrentQR():Promise<wa.QREvent>;
 export function GetGroupInfo(arg1:string):Promise<wa.GroupInfo>;
 
 export function GetMediaCacheStats():Promise<media.CacheStats>;
+
+export function GetMessage(arg1:string,arg2:string):Promise<store.Message>;
 
 export function GetMessageInfo(arg1:string,arg2:string):Promise<store.MessageInfo>;
 
@@ -95,7 +99,7 @@ export function SendFavoriteSticker(arg1:string,arg2:string,arg3:string):Promise
 
 export function SendLocalFile(arg1:string,arg2:string,arg3:string,arg4:string):Promise<store.Message>;
 
-export function SendMessage(arg1:string,arg2:string,arg3:string):Promise<store.Message>;
+export function SendMessage(arg1:string,arg2:string,arg3:string,arg4:string,arg5:boolean):Promise<store.Message>;
 
 export function SendOwnSticker(arg1:string,arg2:string,arg3:string):Promise<void>;
 

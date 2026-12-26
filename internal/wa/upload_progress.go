@@ -36,6 +36,7 @@ func (t progressTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 type PreparedMedia struct {
+	owner     string
 	Upload    whatsmeow.UploadResponse
 	MessageID string
 }
@@ -45,9 +46,15 @@ func (m *Manager) PrepareMedia(ctx context.Context, file *os.File, name string, 
 	m.mu.Lock()
 	cli := m.client
 	m.mu.Unlock()
-	if cli == nil || !cli.IsConnected() {
+	if cli == nil || !cli.IsConnected() || cli.Store == nil || cli.Store.ID == nil {
 		return PreparedMedia{}, errors.New("not connected to WhatsApp")
 	}
+	owner := canonicalJID(*cli.Store.ID)
+	ctx, done, err := m.beginWork(ctx, cli)
+	if err != nil {
+		return PreparedMedia{}, err
+	}
+	defer done()
 	info, err := file.Stat()
 	if err != nil {
 		return PreparedMedia{}, err
@@ -70,5 +77,5 @@ func (m *Manager) PrepareMedia(ctx context.Context, file *os.File, name string, 
 		uploadCtx = context.WithValue(ctx, progressKey{}, report)
 	}
 	upload, err := cli.UploadReader(uploadCtx, file, nil, kind)
-	return PreparedMedia{Upload: upload, MessageID: string(cli.GenerateMessageID())}, err
+	return PreparedMedia{owner: owner, Upload: upload, MessageID: string(cli.GenerateMessageID())}, err
 }

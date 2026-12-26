@@ -32,7 +32,7 @@ type Prefs struct {
 	Theme                string `json:"theme"`
 	CacheMaxMB           int    `json:"cacheMaxMB"`
 	// LinkPreviews loads previews of received links automatically, which reveals the user's IP to those sites.
-	LinkPreviews bool `json:"linkPreviews"`
+	LinkPreviews bool `json:"autoLinkPreviews"`
 }
 
 // DefaultPrefs returns safe initial preferences.
@@ -43,6 +43,7 @@ func DefaultPrefs() Prefs {
 		NotificationsEnabled: true,
 		Theme:                "dark",
 		CacheMaxMB:           DefaultCacheMaxMB,
+		LinkPreviews:         false,
 	}
 }
 
@@ -80,6 +81,16 @@ func LoadPrefsStore(path string) (*PrefsStore, error) {
 	loaded := DefaultPrefs()
 	if err := json.Unmarshal(raw, &loaded); err != nil {
 		return ps, fmt.Errorf("parse prefs %s: %w", path, err)
+	}
+	var keys struct {
+		Legacy  *bool `json:"linkPreviews"`
+		Current *bool `json:"autoLinkPreviews"`
+	}
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return ps, err
+	}
+	if keys.Current == nil && keys.Legacy != nil {
+		loaded.LinkPreviews = *keys.Legacy
 	}
 	ps.prefs = sanitizePrefs(loaded)
 	return ps, nil

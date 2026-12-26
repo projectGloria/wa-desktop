@@ -2,6 +2,8 @@
   import { tick, untrack } from 'svelte'
   import type { store } from '../../../wailsjs/go/models'
   import { chatsStore } from '../stores/chats.svelte'
+  import { settingsStore } from '../stores/settings.svelte'
+  import { dragScroll } from '../utils/dragScroll'
   import { dialogFocus } from '../utils/dialog'
   import {
     dayKey,
@@ -50,6 +52,7 @@
   let stickToBottom = true
   let programmaticScroll = false
   let pendingScrollDelta = 0
+  let dragScrolling = false
 
   let dragDepth = 0
   let dragOver = $state(false)
@@ -107,6 +110,13 @@
     return out
   })
 
+  const LINK_RE = /(?:https?:\/\/|www\.)/i
+
+  function estimateCardHeight(text: string): number {
+    if (!settingsStore.linkPreviews) return 24
+    return /youtube\.com\/shorts\//i.test(text) ? 410 : 265
+  }
+
   function estimateRowHeight(row: VirtualRow): number {
     if (row.kind === 'date') return 38
     const m = row.message
@@ -136,9 +146,9 @@
     }
     if (m.replyToId) {
       h += 46
-      if (m.replyToPreview && /(?:https?:\/\/|www\.)/i.test(m.replyToPreview)) h += 140
+      if (m.replyToPreview && LINK_RE.test(m.replyToPreview)) h += estimateCardHeight(m.replyToPreview)
     }
-    if (m.body && /(?:https?:\/\/|www\.)/i.test(m.body)) h += 96
+    if (m.body && LINK_RE.test(m.body)) h += estimateCardHeight(m.body)
     if (isGroup && !m.fromMe && !row.grouped) h += 18
     if (m.reactions && m.reactions.length > 0 && !m.deleted) h += 26
     return h
@@ -184,7 +194,7 @@
 
   let outgoing = $derived(chatsStore.transfers.filter(t =>
     t.confirmed && t.chat === chatsStore.activeChatId &&
-    !chatsStore.messages.some(message => message.id === t.messageId)
+    (t.phase === 'failed' || !chatsStore.messages.some(message => message.id === t.messageId))
   ))
 
   let prevOutgoingCount = 0
@@ -358,6 +368,13 @@
     }
   }
 
+  // While dragging, new messages and growing rows must not pull the pane to the bottom.
+  function handleDragScroll(active: boolean): void {
+    dragScrolling = active
+    stickToBottom =
+      !active && scroller !== null && scroller.scrollHeight - (scroller.scrollTop + scroller.clientHeight) < 48
+  }
+
   function handleScroll(): void {
     if (!scroller || scrollRafPending || programmaticScroll) return
     scrollRafPending = true
@@ -371,7 +388,7 @@
 
       if (!programmaticScroll) {
         const distFromBottom = scroller.scrollHeight - (nextTop + scroller.clientHeight)
-        stickToBottom = distFromBottom < 48
+        stickToBottom = !dragScrolling && distFromBottom < 48
       }
 
       if (
@@ -455,7 +472,7 @@
       if (isNew && newest.fromMe) stickToBottom = true
       else if (isNew && awayFromBottom) unseenBelow = true
       const distFromBottom = el.scrollHeight - (el.scrollTop + el.clientHeight)
-      if (stickToBottom || distFromBottom < 140) {
+      if (!dragScrolling && (stickToBottom || distFromBottom < 140)) {
         stickToBottom = true
         void tick().then(() => {
           scrollToBottom()
@@ -743,7 +760,12 @@
       </div>
     </header>
 
-    <div class="msg-scroller" bind:this={scroller} onscroll={handleScroll}>
+    <div
+      class="msg-scroller"
+      bind:this={scroller}
+      onscroll={handleScroll}
+      use:dragScroll={{ ignore: '.bubble-wrap, .emoji-bar, .mini-menu, .latest-anchor, .outgoing-transfer', onActive: handleDragScroll }}
+    >
       {#if chatsStore.loadingOlder}
         <div class="older-indicator">Loading older messages…</div>
       {/if}
@@ -797,6 +819,7 @@
           {#if transfer.caption}<span>{transfer.caption}</span>{/if}
           <AttachmentProgress {transfer} />
           {#if transfer.phase === 'failed'}
+            <button onclick={() => chatsStore.retryTransfer(transfer)}>Retry</button>
             <button onclick={() => chatsStore.discardTransfer(transfer)}>Dismiss</button>
           {/if}
         </div>
@@ -1072,10 +1095,16 @@
   }
 
   .msg-scroller {
+    cursor: grab;
     flex: 1;
     overflow-y: auto;
     overflow-x: hidden;
     position: relative;
+  }
+
+  .msg-scroller :global(.bubble-wrap),
+  .outgoing-transfer {
+    cursor: auto;
   }
 
   .older-indicator {

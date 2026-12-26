@@ -31,12 +31,15 @@ func (a *App) domReady(ctx context.Context) {
 	}
 	a.restoreWindowPosition()
 	a.initTray()
+	if !a.hasTray() {
+		a.ShowWindow()
+	}
 	a.initNotifications()
 	a.scheduleTrayUnread()
 }
 
 func (a *App) beforeClose(ctx context.Context) (prevent bool) {
-	if a.quitting.Load() {
+	if a.quitting.Load() || !a.hasTray() {
 		a.saveWindowGeometry()
 		return false
 	}
@@ -225,9 +228,19 @@ func (a *App) ShowWindow() {
 	a.windowVisible.Store(true)
 }
 
+func (a *App) hasTray() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.tray != nil
+}
+
 // HideWindow hides the main window to the system tray.
 func (a *App) HideWindow() {
 	if a.ctx == nil {
+		return
+	}
+	if !a.hasTray() {
+		a.QuitApp()
 		return
 	}
 	a.saveWindowGeometry()
@@ -302,6 +315,10 @@ func (a *App) refreshTrayUnread() {
 	if shuttingDown || st == nil || tray == nil || ctx == nil {
 		return
 	}
+	if a.signedOut.Load() {
+		tray.SetUnread(0)
+		return
+	}
 	total, err := st.TotalUnread(ctx)
 	if err != nil {
 		log.Printf("desktop: query total unread: %v", err)
@@ -311,7 +328,7 @@ func (a *App) refreshTrayUnread() {
 }
 
 func (a *App) maybeNotify(evt wa.MessageEvent) {
-	if !a.notifReady.Load() {
+	if a.signedOut.Load() || !a.notifReady.Load() {
 		return
 	}
 	if a.prefs != nil && !a.prefs.Get().NotificationsEnabled {

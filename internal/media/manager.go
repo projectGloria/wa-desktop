@@ -78,6 +78,8 @@ type Manager struct {
 	workCancel context.CancelFunc
 
 	mu           sync.Mutex
+	workers      sync.WaitGroup
+	linkSem      chan struct{}
 	evictMu      sync.Mutex
 	inFlight     map[string]*inFlightCall
 	linkInFlight map[string]*linkInFlightCall
@@ -137,6 +139,7 @@ func NewManager(baseDir string, st *store.Store, maxBytes int64, onEvent func(Me
 		inFlight:        make(map[string]*inFlightCall),
 		linkInFlight:    make(map[string]*linkInFlightCall),
 		avatarNeg:       make(map[string]time.Time),
+		linkSem:         make(chan struct{}, 6),
 		avatarSem:       make(chan struct{}, maxAvatarConcurrency),
 		evictTrigger:    make(chan struct{}, 1),
 	}
@@ -147,9 +150,12 @@ func NewManager(baseDir string, st *store.Store, maxBytes int64, onEvent func(Me
 
 // Close cancels any in-flight background media or avatar fetches.
 func (m *Manager) Close() {
+	m.mu.Lock()
 	if m.lifeCancel != nil {
 		m.lifeCancel()
 	}
+	m.mu.Unlock()
+	m.workers.Wait()
 	if m.httpCli != nil {
 		m.httpCli.CloseIdleConnections()
 	}
@@ -158,7 +164,7 @@ func (m *Manager) Close() {
 	}
 }
 
-func (m *Manager) triggerEvict() {
+func (m *Manager) ScheduleEviction() {
 	if m.evictTrigger == nil {
 		return
 	}
@@ -174,7 +180,14 @@ func (m *Manager) evictLoop() {
 		case <-m.lifeCtx.Done():
 			return
 		case <-m.evictTrigger:
-			m.evictIfNeeded()
+			select {
+			case <-m.lifeCtx.Done():
+				return
+			case <-time.After(150 * time.Millisecond):
+			}
+			if m.store != nil {
+				m.evictIfNeeded()
+			}
 		}
 	}
 }
@@ -219,6 +232,7 @@ func (m *Manager) SaveThumbnail(chatID, msgID string, jpegBytes []byte) (string,
 		_ = os.Remove(tmp)
 		return "", fmt.Errorf("rename thumbnail: %w", err)
 	}
+	m.ScheduleEviction()
 	return dst, nil
 }
 
@@ -251,7 +265,7 @@ func (m *Manager) StoreLocalFile(chatID, msgID, srcPath, mimeType string) (strin
 		_ = os.Remove(tmp)
 		return "", 0, fmt.Errorf("commit cached file: %w", err)
 	}
-	m.triggerEvict()
+	m.ScheduleEviction()
 	return dst, n, nil
 }
 
@@ -289,11 +303,17 @@ func (m *Manager) EnsureDownloaded(ctx context.Context, chatID, msgID string) (s
 		}
 	}
 	call := &inFlightCall{done: make(chan struct{})}
+	work := m.workCtx
+	if work.Err() != nil {
+		m.mu.Unlock()
+		return "", work.Err()
+	}
+	m.workers.Add(1)
 	m.inFlight[key] = call
 	m.mu.Unlock()
-
 	go func() {
-		dlCtx, cancel := context.WithTimeout(m.opCtx(), 60*time.Second)
+		defer m.workers.Done()
+		dlCtx, cancel := context.WithTimeout(work, 60*time.Second)
 		defer cancel()
 		path, dlErr := m.downloadOnce(dlCtx, item)
 
@@ -305,7 +325,7 @@ func (m *Manager) EnsureDownloaded(ctx context.Context, chatID, msgID string) (s
 		m.mu.Unlock()
 
 		if dlErr == nil {
-			m.triggerEvict()
+			m.ScheduleEviction()
 		}
 	}()
 
@@ -360,7 +380,9 @@ func (m *Manager) downloadOnce(ctx context.Context, item *store.MediaWithType) (
 	}
 	dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	if err := m.store.UpdateMediaState(dbCtx, rec.ChatID, rec.MessageID, dst, size, "ready"); err != nil {
-		log.Printf("media: update ready state failed: %v", err)
+		dbCancel()
+		_ = os.Remove(dst)
+		return "", fmt.Errorf("publish downloaded file: %w", err)
 	}
 	dbCancel()
 	m.emit(MediaEvent{ChatID: rec.ChatID, MessageID: rec.MessageID, Status: "ready"})
@@ -421,11 +443,17 @@ func (m *Manager) EnsureAvatar(ctx context.Context, jid string) (string, error) 
 		}
 	}
 	call := &inFlightCall{done: make(chan struct{})}
+	work := m.workCtx
+	if work.Err() != nil {
+		m.mu.Unlock()
+		return "", work.Err()
+	}
+	m.workers.Add(1)
 	m.inFlight[key] = call
 	m.mu.Unlock()
-
 	go func() {
-		avCtx, cancel := context.WithTimeout(m.opCtx(), 20*time.Second)
+		defer m.workers.Done()
+		avCtx, cancel := context.WithTimeout(work, 20*time.Second)
 		defer cancel()
 		path, err := m.fetchAvatarOnce(avCtx, jid, dst)
 
@@ -497,11 +525,17 @@ func (m *Manager) EnsureAvatarFull(ctx context.Context, jid string) (string, err
 		}
 	}
 	call := &inFlightCall{done: make(chan struct{})}
+	work := m.workCtx
+	if work.Err() != nil {
+		m.mu.Unlock()
+		return "", work.Err()
+	}
+	m.workers.Add(1)
 	m.inFlight[key] = call
 	m.mu.Unlock()
-
 	go func() {
-		avCtx, cancel := context.WithTimeout(m.opCtx(), 20*time.Second)
+		defer m.workers.Done()
+		avCtx, cancel := context.WithTimeout(work, 20*time.Second)
 		defer cancel()
 		path, err := m.fetchAvatarURLToFile(avCtx, fb.GetFullProfilePictureURL, jid, dst, false)
 
@@ -610,6 +644,7 @@ func (m *Manager) fetchAvatarURLToFile(
 		_ = os.Remove(tmp)
 		return "", err
 	}
+	m.ScheduleEviction()
 	return dst, nil
 }
 
@@ -727,6 +762,7 @@ func (m *Manager) CacheAvatarBytes(jid string, data []byte) {
 	m.mu.Lock()
 	delete(m.avatarNeg, jid)
 	m.mu.Unlock()
+	m.ScheduleEviction()
 }
 
 // SetMaxBytes updates the disk cache size cap and triggers LRU eviction if needed.
@@ -737,7 +773,7 @@ func (m *Manager) SetMaxBytes(maxBytes int64) {
 	m.mu.Lock()
 	m.maxBytes = maxBytes
 	m.mu.Unlock()
-	m.triggerEvict()
+	m.ScheduleEviction()
 }
 
 func (m *Manager) currentMaxBytes() int64 {
@@ -857,7 +893,14 @@ func (m *Manager) Clear() error {
 func (m *Manager) ClearAll() error {
 	m.mu.Lock()
 	m.workCancel()
-	m.workCtx, m.workCancel = context.WithCancel(m.lifeCtx)
+	m.mu.Unlock()
+	m.workers.Wait()
+	defer func() {
+		m.mu.Lock()
+		m.workCtx, m.workCancel = context.WithCancel(m.lifeCtx)
+		m.mu.Unlock()
+	}()
+	m.mu.Lock()
 	m.avatarNeg = make(map[string]time.Time)
 	m.mu.Unlock()
 

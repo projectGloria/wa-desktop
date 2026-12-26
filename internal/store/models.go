@@ -35,15 +35,16 @@ type MessageMedia struct {
 
 // Message represents a single WhatsApp message row in the local cache.
 type Message struct {
-	ID             string        `json:"id"`
-	Seq            int64         `json:"seq,omitempty"`
-	ChatID         string        `json:"chatId"`
-	SenderJID      string        `json:"senderJid"`
-	SenderName     string        `json:"senderName,omitempty"`
-	FromMe         bool          `json:"fromMe"`
-	Timestamp      int64         `json:"timestamp"`
-	Type           string        `json:"type"`
-	Body           string        `json:"body"`
+	ExpiresAt          int64             `json:"-"`
+	ID                 string            `json:"id"`
+	Seq                int64             `json:"seq,omitempty"`
+	ChatID             string            `json:"chatId"`
+	SenderJID          string            `json:"senderJid"`
+	SenderName         string            `json:"senderName,omitempty"`
+	FromMe             bool              `json:"fromMe"`
+	Timestamp          int64             `json:"timestamp"`
+	Type               string            `json:"type"`
+	Body               string            `json:"body"`
 	ReplyToID          string            `json:"replyToId,omitempty"`
 	ReplyToSender      string            `json:"replyToSender,omitempty"`
 	ReplyToSenderName  string            `json:"replyToSenderName,omitempty"`
@@ -52,11 +53,11 @@ type Message struct {
 	ReplyToHasThumb    bool              `json:"replyToHasThumb,omitempty"`
 	ReplyToMediaStatus string            `json:"replyToMediaStatus,omitempty"`
 	Status             string            `json:"status,omitempty"`
-	Edited         bool          `json:"edited,omitempty"`
-	Deleted        bool          `json:"deleted,omitempty"`
-	Media          *MessageMedia     `json:"media,omitempty"`
-	Reactions      []Reaction        `json:"reactions,omitempty"`
-	Mentions       map[string]string `json:"mentions,omitempty"`
+	Edited             bool              `json:"edited,omitempty"`
+	Deleted            bool              `json:"deleted,omitempty"`
+	Media              *MessageMedia     `json:"media,omitempty"`
+	Reactions          []Reaction        `json:"reactions,omitempty"`
+	Mentions           map[string]string `json:"mentions,omitempty"`
 }
 
 // LocalOverride stores UI-only local display name and avatar overrides for a JID.
@@ -86,6 +87,9 @@ type LinkPreview struct {
 	ImagePath   string `json:"-"`
 	HasImage    bool   `json:"hasImage,omitempty"`
 	FetchedAt   int64  `json:"fetchedAt"`
+	// Size of the picture, read from the file when the preview is served; 0 when unknown. Not stored.
+	ImageWidth  int `json:"imageWidth,omitempty"`
+	ImageHeight int `json:"imageHeight,omitempty"`
 }
 
 // ReceiptDetail represents per-recipient delivery/read/played timestamps for a message.

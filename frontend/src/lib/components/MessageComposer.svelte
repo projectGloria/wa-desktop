@@ -1,11 +1,12 @@
 <script lang="ts">
   import VoiceRecorder from './VoiceRecorder.svelte'
   import { tick, untrack } from 'svelte'
-  import { deleteOwnSticker, listFavoriteStickers, listOwnStickers, sendTyping } from '../api/wa'
-  import type { store } from '../../../wailsjs/go/models'
+  import { deleteOwnSticker, getGroupInfo, listFavoriteStickers, listOwnStickers, sendTyping } from '../api/wa'
+  import type { store, wa } from '../../../wailsjs/go/models'
   import { chatsStore } from '../stores/chats.svelte'
   import { connection } from '../stores/connection.svelte'
   import { replyAuthorFallback, senderColor } from '../utils/format'
+  import Avatar from './Avatar.svelte'
   import Icon from './Icon.svelte'
   import StickerMaker from './StickerMaker.svelte'
   import EmojiPicker from './EmojiPicker.svelte'
@@ -79,6 +80,110 @@
   let prevChatId: string | null = null
   const drafts = new Map<string, string>()
 
+  const groupParticipantsCache = new Map<string, wa.GroupParticipantInfo[]>()
+  const draftMentions = new Map<string, Map<string, string>>()
+  let mentionParticipants = $state<wa.GroupParticipantInfo[]>([])
+  let mentionQuery = $state<string | null>(null)
+  let mentionRange = $state<{ start: number; end: number } | null>(null)
+  let mentionIndex = $state(0)
+  let pendingMentions = new Map<string, string>()
+  let loadingMentionsChat: string | null = null
+
+  let filteredMentions = $derived.by(() => {
+    if (mentionQuery === null) return []
+    const q = mentionQuery.toLowerCase()
+    if (!q) return mentionParticipants
+    return mentionParticipants.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.phone ?? '').toLowerCase().includes(q) ||
+        p.jid.split('@')[0].includes(q),
+    )
+  })
+
+  async function loadGroupParticipants(chatId: string): Promise<void> {
+    if (!chatId || !chatsStore.activeChat?.isGroup) return
+    const cached = groupParticipantsCache.get(chatId)
+    if (cached) {
+      if (chatsStore.activeChatId === chatId) mentionParticipants = cached
+      return
+    }
+    if (!online || loadingMentionsChat === chatId) return
+    loadingMentionsChat = chatId
+    try {
+      const info = await getGroupInfo(chatId)
+      if (!info) return
+      const selfJID = chatsStore.selfJID
+      const selfIDs = chatsStore.selfIDs
+      const list = (info.participants ?? [])
+        .filter((p) => {
+          const user = p.jid.split('@')[0]
+          return p.jid !== selfJID && !selfIDs.includes(user)
+        })
+        .map((p) => ({ ...p, name: p.name.replace(/ \(You\)$/, '') }))
+      groupParticipantsCache.set(chatId, list)
+      if (chatsStore.activeChatId === chatId) {
+        mentionParticipants = list
+      }
+    } catch {
+      // Ignore transient group info failures
+    } finally {
+      if (loadingMentionsChat === chatId) loadingMentionsChat = null
+    }
+  }
+
+  function updateMentionTrigger(): void {
+    if (!chatsStore.activeChat?.isGroup || !textareaEl) {
+      mentionQuery = null
+      mentionRange = null
+      return
+    }
+    const caret = textareaEl.selectionStart ?? text.length
+    const before = text.slice(0, caret)
+    const match = before.match(/(^|[\s(])@([^\s@]*)$/)
+    if (!match || match.index === undefined) {
+      mentionQuery = null
+      mentionRange = null
+      return
+    }
+    mentionRange = { start: match.index + match[1].length, end: caret }
+    mentionQuery = match[2]
+    mentionIndex = 0
+    if (chatsStore.activeChatId) void loadGroupParticipants(chatsStore.activeChatId)
+  }
+
+  async function selectMention(p: wa.GroupParticipantInfo): Promise<void> {
+    if (!mentionRange) return
+    const { start, end } = mentionRange
+    const insert = `@${p.name} `
+    text = text.slice(0, start) + insert + text.slice(end)
+    pendingMentions.set(p.name, p.jid)
+    mentionQuery = null
+    mentionRange = null
+    await tick()
+    const nextCaret = start + insert.length
+    textareaEl?.focus()
+    textareaEl?.setSelectionRange(nextCaret, nextCaret)
+    resizeTextarea()
+  }
+
+  function escapeRegExp(s: string): string {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  }
+
+  function encodeMentions(raw: string): string {
+    if (pendingMentions.size === 0 || !raw.includes('@')) return raw
+    let out = raw
+    const entries = Array.from(pendingMentions.entries()).sort((a, b) => b[0].length - a[0].length)
+    for (const [name, jid] of entries) {
+      const user = jid.split('@')[0]
+      if (!user) continue
+      const re = new RegExp(`@${escapeRegExp(name)}(?=$|[\\s.,!?:;\\)\\]])`, 'g')
+      out = out.replace(re, `@${user}`)
+    }
+    return out
+  }
+
   let online = $derived(connection.status.state === 'online')
   let hasAttachment = $derived(chatsStore.pendingAttachment !== null)
   let canSend = $derived(
@@ -131,6 +236,7 @@
 
   function handleInput(): void {
     resizeTextarea()
+    updateMentionTrigger()
     if (text.trim().length > 0) {
       notifyTyping()
     } else {
@@ -153,14 +259,23 @@
   }
 
   // Put a message that failed to send back where it was typed, after anything written since.
-  function restoreUnsent(chatId: string | null, payload: string, replyTarget: store.Message | null): void {
+  function restoreUnsent(
+    chatId: string | null,
+    payload: string,
+    replyTarget: store.Message | null,
+    savedMentions: Map<string, string>,
+  ): void {
     if (!chatId) return
     const join = (current: string) => (current.trim() ? `${current}\n${payload}` : payload)
     if (chatsStore.activeChatId !== chatId) {
       drafts.set(chatId, join(drafts.get(chatId) ?? ''))
+      const existing = draftMentions.get(chatId) ?? new Map<string, string>()
+      for (const [k, v] of savedMentions) existing.set(k, v)
+      if (existing.size > 0) draftMentions.set(chatId, existing)
       return
     }
     text = join(text)
+    for (const [k, v] of savedMentions) pendingMentions.set(k, v)
     if (replyTarget && !chatsStore.replyTo) chatsStore.setReplyTo(replyTarget)
     queueMicrotask(resizeTextarea)
   }
@@ -168,14 +283,23 @@
   async function submit(): Promise<void> {
     if (!canSend || voiceOpen) return
     const payload = text
+    const encoded = encodeMentions(payload)
+    const savedMentions = new Map(pendingMentions)
     const chatId = chatsStore.activeChatId
     const hasFile = chatsStore.pendingAttachment !== null
 
     if (!hasFile) {
+      const preview = !composerLinkDismissed
       const replyTarget = chatsStore.replyTo
       const replyId = replyTarget?.id ?? ''
       text = ''
-      if (chatId) drafts.delete(chatId)
+      pendingMentions.clear()
+      mentionQuery = null
+      mentionRange = null
+      if (chatId) {
+        drafts.delete(chatId)
+        draftMentions.delete(chatId)
+      }
       if (chatsStore.replyTo) chatsStore.setReplyTo(null)
       composerLinkURL = null
       composerLinkDismissed = false
@@ -184,16 +308,22 @@
         resizeTextarea()
         textareaEl?.focus()
       })
-      if (!(await chatsStore.sendText(payload, replyId))) {
-        restoreUnsent(chatId, payload, replyTarget)
+      if (!(await chatsStore.sendText(encoded, replyId, preview))) {
+        restoreUnsent(chatId, payload, replyTarget, savedMentions)
       }
       return
     }
 
-    if (chatsStore.sendPendingAttachment(payload)) {
+    if (chatsStore.sendPendingAttachment(encoded)) {
       stopTyping(chatId)
       text = ''
-      if (chatId) drafts.delete(chatId)
+      pendingMentions.clear()
+      mentionQuery = null
+      mentionRange = null
+      if (chatId) {
+        drafts.delete(chatId)
+        draftMentions.delete(chatId)
+      }
       await tick()
       resizeTextarea()
       textareaEl?.focus()
@@ -218,6 +348,29 @@
   function handleKeydown(e: KeyboardEvent): void {
     // Keys pressed while an IME is composing belong to the IME.
     if (e.isComposing || e.keyCode === 229) return
+    if (mentionQuery !== null && filteredMentions.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        mentionIndex = (mentionIndex + 1) % filteredMentions.length
+        return
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        mentionIndex = (mentionIndex - 1 + filteredMentions.length) % filteredMentions.length
+        return
+      }
+      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+        e.preventDefault()
+        void selectMention(filteredMentions[mentionIndex])
+        return
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        mentionQuery = null
+        mentionRange = null
+        return
+      }
+    }
     if (e.key === 'Escape') {
       if (emojiOpen) {
         e.preventDefault()
@@ -266,10 +419,17 @@
       if (prevChatId && prevChatId !== current) {
         if (text.trim()) {
           drafts.set(prevChatId, text)
+          if (pendingMentions.size > 0) draftMentions.set(prevChatId, new Map(pendingMentions))
+          else draftMentions.delete(prevChatId)
         } else {
           drafts.delete(prevChatId)
+          draftMentions.delete(prevChatId)
         }
         text = current ? (drafts.get(current) ?? '') : ''
+        pendingMentions = current ? new Map(draftMentions.get(current) ?? []) : new Map()
+        mentionParticipants = current ? (groupParticipantsCache.get(current) ?? []) : []
+        mentionQuery = null
+        mentionRange = null
         favorites = null
         emojiOpen = false
         makerOpen = false
@@ -278,6 +438,9 @@
         queueMicrotask(resizeTextarea)
       }
       prevChatId = current
+      if (current && chatsStore.activeChat?.isGroup) {
+        void loadGroupParticipants(current)
+      }
     })
     return () => {
       stopTyping(current)
@@ -372,6 +535,9 @@
       {#if chatsStore.preview}<AttachmentProgress transfer={chatsStore.preview} />{/if}
       <footer>
         <button onclick={() => chatsStore.clearPendingAttachment()}>Cancel</button>
+        {#if chatsStore.preview?.phase === 'failed'}
+          <button onclick={() => chatsStore.preview && chatsStore.retryTransfer(chatsStore.preview)}>Retry upload</button>
+        {/if}
         <button disabled={!canSend || voiceOpen || chatsStore.preview?.phase === 'failed'} onclick={submit}>Send</button>
       </footer>
     </dialog>
@@ -455,6 +621,28 @@
   {#if emojiOpen && !voiceOpen}
     <EmojiPicker onPick={insertEmoji} onClose={closeEmoji} />
   {/if}
+  {#if mentionQuery !== null && filteredMentions.length > 0 && !voiceOpen}
+    <div class="mention-popup" role="listbox" aria-label="Mention participant">
+      {#each filteredMentions as p, i (p.jid)}
+        <button
+          type="button"
+          class="mention-item"
+          class:active={i === mentionIndex}
+          role="option"
+          aria-selected={i === mentionIndex}
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => void selectMention(p)}
+        >
+          <Avatar jid={p.jid} label={p.name} size={24} />
+          <span class="mention-name">{p.name}</span>
+          {#if p.phone && p.phone !== p.name}
+            <span class="mention-phone">{p.phone}</span>
+          {/if}
+        </button>
+      {/each}
+    </div>
+  {/if}
+
   {#if voiceOpen && chatsStore.activeChatId}
     {#key chatsStore.activeChatId}
       <VoiceRecorder chatId={chatsStore.activeChatId} {online} onClose={closeVoice} />
@@ -495,6 +683,8 @@
       bind:value={text}
       oninput={handleInput}
       onkeydown={handleKeydown}
+      onkeyup={updateMentionTrigger}
+      onclick={updateMentionTrigger}
       onpaste={handlePaste}
       rows="1"
       disabled={chatsStore.uploadingMedia}
@@ -734,5 +924,50 @@
   .link-preview-inner {
     flex: 1;
     min-width: 0;
+  }
+
+  .mention-popup {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 220px;
+    overflow-y: auto;
+    padding: 4px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background-color: var(--bg-panel);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  }
+
+  .mention-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    text-align: left;
+    transition: background-color 100ms ease;
+  }
+
+  .mention-item:hover,
+  .mention-item.active {
+    background-color: var(--bg-hover);
+  }
+
+  .mention-name {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mention-phone {
+    margin-left: auto;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    flex-shrink: 0;
   }
 </style>

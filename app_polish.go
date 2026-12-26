@@ -383,7 +383,7 @@ func (a *App) GetCachedLinkPreview(rawURL string) (*store.LinkPreview, error) {
 
 // OpenExternalURL opens a validated http/https URL in the user's default browser.
 func (a *App) OpenExternalURL(rawURL string) error {
-	norm, _, err := media.NormalizeLinkURL(rawURL)
+	norm, err := navigationURL(rawURL)
 	if err != nil {
 		return err
 	}
@@ -451,4 +451,16 @@ func (a *App) ListChatMedia(chatID, kind string, limit int) ([]store.Message, er
 		return nil, err
 	}
 	return st.ListChatMedia(a.getCtx(), chatID, kind, limit)
+}
+
+// Preview cache keys omit fragments, but browser destinations must retain them.
+func navigationURL(raw string) (string, error) {
+	norm, _, err := media.NormalizeLinkURL(raw)
+	if err != nil {
+		return "", err
+	}
+	if _, fragment, ok := strings.Cut(strings.TrimSpace(raw), "#"); ok {
+		norm += "#" + fragment
+	}
+	return norm, nil
 }

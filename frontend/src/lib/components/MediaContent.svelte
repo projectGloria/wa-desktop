@@ -53,7 +53,7 @@
     void chatsStore.openMedia(message.chatId, message.id)
   }
 
-  let photoDimensions = $derived.by(() => {
+  let mediaDimensions = $derived.by(() => {
     const w = media?.width ?? 0
     const h = media?.height ?? 0
     if (w <= 0 || h <= 0) return null
@@ -97,9 +97,9 @@
           class="photo-img"
           src={fileUrl}
           alt={message.body || 'Photo'}
-          width={photoDimensions?.width}
-          height={photoDimensions?.height}
-          style:aspect-ratio={photoDimensions ? `${photoDimensions.width} / ${photoDimensions.height}` : undefined}
+          width={mediaDimensions?.width}
+          height={mediaDimensions?.height}
+          style:aspect-ratio={mediaDimensions ? `${mediaDimensions.width} / ${mediaDimensions.height}` : undefined}
           loading="lazy"
           decoding="async"
           onload={() => onMediaLoaded?.()}
@@ -110,7 +110,12 @@
         />
       </button>
     {:else}
-      <div class="thumb-frame">
+      <div
+        class="thumb-frame"
+        style:width={mediaDimensions ? `${mediaDimensions.width}px` : undefined}
+        style:height={mediaDimensions ? `${mediaDimensions.height}px` : undefined}
+        style:aspect-ratio={mediaDimensions ? `${mediaDimensions.width} / ${mediaDimensions.height}` : undefined}
+      >
         {#if thumbUrl}
           <img
             class="thumb-img"
@@ -164,6 +169,9 @@
       <video
         class="video-player"
         src={fileUrl}
+        width={mediaDimensions?.width}
+        height={mediaDimensions?.height}
+        style:aspect-ratio={mediaDimensions ? `${mediaDimensions.width} / ${mediaDimensions.height}` : undefined}
         controls
         preload="metadata"
         onloadedmetadata={() => onMediaLoaded?.()}
@@ -174,9 +182,24 @@
       >
         <track kind="captions" />
       </video>
-      <button type="button" class="subtle-link" onclick={triggerOpen}>Open in system player</button>
+      <button
+        type="button"
+        class="video-open-btn"
+        title="Open in system player"
+        aria-label="Open in system player"
+        onclick={triggerOpen}
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M14 4h6v6M10 14 20 4M20 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5" />
+        </svg>
+      </button>
     {:else}
-      <div class="thumb-frame">
+      <div
+        class="thumb-frame"
+        style:width={mediaDimensions ? `${mediaDimensions.width}px` : undefined}
+        style:height={mediaDimensions ? `${mediaDimensions.height}px` : undefined}
+        style:aspect-ratio={mediaDimensions ? `${mediaDimensions.width} / ${mediaDimensions.height}` : undefined}
+      >
         {#if thumbUrl}
           <img
             class="thumb-img"
@@ -299,7 +322,7 @@
 
   .image-box,
   .video-box {
-    margin-bottom: 4px;
+    position: relative;
   }
 
   .img-btn {
@@ -372,17 +395,38 @@
 
   .video-player {
     display: block;
-    max-width: 320px;
-    max-height: 300px;
+    max-width: 300px;
+    max-height: 320px;
+    width: 100%;
+    height: auto;
     border-radius: 6px;
     background-color: #000;
   }
 
-  .subtle-link {
-    margin-top: 4px;
-    font-size: 11.5px;
-    color: var(--text-secondary);
-    text-decoration: underline;
+  .video-open-btn {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
+    background-color: rgba(11, 20, 26, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    transition: opacity 120ms ease, background-color 120ms ease;
+  }
+
+  .video-box:hover .video-open-btn,
+  .video-open-btn:focus-visible {
+    opacity: 1;
+  }
+
+  .video-open-btn:hover {
+    background-color: rgba(11, 20, 26, 0.92);
   }
 
   .audio-box {

@@ -4,6 +4,7 @@
   import { chatsStore } from '../stores/chats.svelte'
   import { connection } from '../stores/connection.svelte'
   import { displayChatName, formatChatTimestamp } from '../utils/format'
+  import { dragScroll } from '../utils/dragScroll'
   import Avatar from './Avatar.svelte'
   import Icon from './Icon.svelte'
   import CustomizeChatModal from './CustomizeChatModal.svelte'
@@ -25,7 +26,7 @@
   let contextMenu = $state<{ chat: store.Chat; x: number; y: number } | null>(null)
   let customizeChat = $state<store.Chat | null>(null)
 
-  let archivedCount = $derived(chatsStore.chats.filter((c) => c.archived).length)
+  let archivedCount = $derived(chatsStore.archiveCount)
   let filteredChats = $derived(
     chatsStore.chats.filter((c) => (chatsStore.showArchived ? c.archived : !c.archived)),
   )
@@ -153,7 +154,7 @@
       type="button"
       class="archive-bar"
       onclick={() => {
-        chatsStore.showArchived = !chatsStore.showArchived
+        chatsStore.switchFolder()
         if (scroller) scroller.scrollTop = 0
         scrollTop = 0
       }}
@@ -183,6 +184,7 @@
     class="chat-scroller"
     bind:this={scroller}
     onscroll={handleScroll}
+    use:dragScroll={{}}
     role="listbox"
     aria-label="Chats"
   >

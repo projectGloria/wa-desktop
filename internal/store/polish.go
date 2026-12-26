@@ -251,7 +251,7 @@ WHERE id = ? AND last_message_id = ?;
 	return nil
 }
 
-// DeleteMessageForMe permanently removes a message from the local cache and refreshes chat preview.
+// DeleteMessageForMe keeps a marker so later syncs cannot restore the message.
 func (s *Store) DeleteMessageForMe(ctx context.Context, chatID, messageID string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -259,8 +259,17 @@ func (s *Store) DeleteMessageForMe(ctx context.Context, chatID, messageID string
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// An expired unread message must not leave a badge or make an earlier row look unread.
+	if _, err := tx.ExecContext(ctx, `UPDATE chats SET unread_count=unread_count-1
+ WHERE id=? AND unread_count>0 AND EXISTS (
+ SELECT 1 FROM messages WHERE chat_id=? AND id=? AND from_me=0 AND timestamp>chats.read_through)`, chatID, chatID, messageID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO removed_messages VALUES (?,?)", chatID, messageID); err != nil {
+		return err
+	}
 	var mediaPath, thumbPath string
-	_ = tx.QueryRowContext(ctx, `SELECT path, thumb_path FROM media WHERE chat_id = ? AND message_id = ?;`, chatID, messageID).Scan(&mediaPath, &thumbPath)
+	_ = tx.QueryRowContext(ctx, "SELECT path, thumb_path FROM media WHERE chat_id = ? AND message_id = ?;", chatID, messageID).Scan(&mediaPath, &thumbPath)
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM reactions WHERE chat_id = ? AND message_id = ?;`, chatID, messageID); err != nil {
 		return fmt.Errorf("delete message reactions: %w", err)

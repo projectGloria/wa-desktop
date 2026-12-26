@@ -12,7 +12,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 8
+const currentSchemaVersion = 9
 
 // Store owns the local SQLite message cache database.
 type Store struct {
@@ -102,6 +102,11 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("apply schema v8: %w", err)
 		}
 	}
+	if version < 9 {
+		if _, err := tx.ExecContext(ctx, schemaV9); err != nil {
+			return fmt.Errorf("apply schema v9: %w", err)
+		}
+	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d;", currentSchemaVersion)); err != nil {
 		return fmt.Errorf("set schema version: %w", err)
 	}
@@ -123,7 +128,7 @@ func (s *Store) Clear(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	for _, tbl := range []string{"own_stickers", "favorite_stickers", "reactions", "message_receipts", "link_previews", "media", "messages", "chats", "contacts", "local_overrides"} {
+	for _, tbl := range []string{"chat_timers", "removed_messages", "own_stickers", "favorite_stickers", "reactions", "message_receipts", "link_previews", "media", "messages", "chats", "contacts", "local_overrides"} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
 			return fmt.Errorf("clear %s: %w", tbl, err)
 		}
@@ -367,3 +372,45 @@ func (s *Store) stickerIDs(ctx context.Context, query string) ([]string, error) 
 	}
 	return ids, rows.Err()
 }
+
+const schemaV9 = `
+ALTER TABLE chats ADD COLUMN read_through INTEGER NOT NULL DEFAULT 0;
+UPDATE chats SET read_through=last_message_ts WHERE unread_count=0;
+ALTER TABLE messages ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX messages_expiry ON messages(expires_at) WHERE expires_at > 0;
+CREATE INDEX messages_quotes ON messages(chat_id,reply_to_id) WHERE reply_to_id != '';
+CREATE TABLE chat_timers(chat_id TEXT PRIMARY KEY, seconds INTEGER NOT NULL, changed INTEGER NOT NULL);
+CREATE TABLE removed_messages(chat_id TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(chat_id,id));
+CREATE TABLE account_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner TEXT NOT NULL, clearing INTEGER NOT NULL);
+INSERT INTO account_state VALUES(1,'',0);
+UPDATE messages SET reply_to_id='',reply_to_sender='',reply_to_preview='' WHERE deleted=1;
+UPDATE chats SET last_message_preview='This message was deleted' WHERE EXISTS
+ (SELECT 1 FROM messages WHERE chat_id=chats.id AND id=chats.last_message_id AND deleted=1);
+CREATE TRIGGER prevent_reimport BEFORE INSERT ON messages WHEN EXISTS
+ (SELECT 1 FROM removed_messages WHERE chat_id=new.chat_id AND id=new.id)
+ BEGIN SELECT RAISE(IGNORE); END;
+CREATE TRIGGER prevent_removed_reactions BEFORE INSERT ON reactions WHEN EXISTS
+ (SELECT 1 FROM removed_messages WHERE chat_id=new.chat_id AND id=new.message_id)
+ BEGIN SELECT RAISE(IGNORE); END;
+CREATE TRIGGER prevent_deleted_media BEFORE INSERT ON media WHEN EXISTS
+ (SELECT 1 FROM removed_messages WHERE chat_id=new.chat_id AND id=new.message_id)
+ OR EXISTS (SELECT 1 FROM messages WHERE chat_id=new.chat_id AND id=new.message_id AND deleted=1)
+ BEGIN SELECT RAISE(IGNORE); END;
+CREATE TRIGGER redact_quotes AFTER INSERT ON removed_messages BEGIN
+ UPDATE messages SET reply_to_id='',reply_to_sender='',reply_to_preview='' WHERE chat_id=new.chat_id AND reply_to_id=new.id;
+END;
+CREATE TRIGGER redact_revoked AFTER UPDATE OF deleted ON messages WHEN new.deleted=1 BEGIN
+ UPDATE messages SET reply_to_id='',reply_to_sender='',reply_to_preview='' WHERE chat_id=new.chat_id AND (id=new.id OR reply_to_id=new.id);
+ DELETE FROM media WHERE chat_id=new.chat_id AND message_id=new.id;
+ DELETE FROM reactions WHERE chat_id=new.chat_id AND message_id=new.id;
+ DELETE FROM message_receipts WHERE chat_id=new.chat_id AND message_id=new.id;
+END;
+CREATE TRIGGER prevent_quote_update AFTER UPDATE OF reply_to_id ON messages WHEN new.reply_to_id!='' AND
+ (new.deleted=1 OR EXISTS(SELECT 1 FROM removed_messages WHERE chat_id=new.chat_id AND id=new.reply_to_id)
+ OR EXISTS(SELECT 1 FROM messages WHERE chat_id=new.chat_id AND id=new.reply_to_id AND deleted=1))
+ BEGIN UPDATE messages SET reply_to_id='',reply_to_sender='',reply_to_preview='' WHERE rowid=new.rowid; END;
+CREATE TRIGGER prevent_quote_replay AFTER INSERT ON messages WHEN new.reply_to_id!='' AND
+ (new.deleted=1 OR EXISTS(SELECT 1 FROM removed_messages WHERE chat_id=new.chat_id AND id=new.reply_to_id)
+ OR EXISTS(SELECT 1 FROM messages WHERE chat_id=new.chat_id AND id=new.reply_to_id AND deleted=1))
+ BEGIN UPDATE messages SET reply_to_id='',reply_to_sender='',reply_to_preview='' WHERE rowid=new.rowid; END;
+`

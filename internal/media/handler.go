@@ -58,7 +58,7 @@ func (m *Manager) handleLinkThumb(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	serveDiskFile(w, r, lp.ImagePath, mimeType, "public, max-age=86400")
+	serveDiskFile(w, r, lp.ImagePath, mimeType)
 }
 
 func (m *Manager) handleThumb(w http.ResponseWriter, r *http.Request) {
@@ -75,7 +75,7 @@ func (m *Manager) handleThumb(w http.ResponseWriter, r *http.Request) {
 
 	// Thumbnails embedded in quotes have no media row; they are only addressed by their hash.
 	if strings.HasPrefix(msgID, "quote:") {
-		serveDiskFile(w, r, filepath.Join(m.thumbsDir, mediaHash(chatID, msgID)+".jpg"), "image/jpeg", "public, max-age=86400")
+		serveDiskFile(w, r, filepath.Join(m.thumbsDir, mediaHash(chatID, msgID)+".jpg"), "image/jpeg")
 		return
 	}
 
@@ -84,7 +84,7 @@ func (m *Manager) handleThumb(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	serveDiskFile(w, r, item.Record.ThumbPath, "image/jpeg", "public, max-age=86400")
+	serveDiskFile(w, r, item.Record.ThumbPath, "image/jpeg")
 }
 
 func (m *Manager) handleFile(w http.ResponseWriter, r *http.Request) {
@@ -127,7 +127,7 @@ func (m *Manager) handleFile(w http.ResponseWriter, r *http.Request) {
 		mimeType = "application/octet-stream"
 		w.Header().Set("Content-Disposition", "attachment")
 	}
-	serveDiskFile(w, r, path, mimeType, "public, max-age=3600")
+	serveDiskFile(w, r, path, mimeType)
 }
 
 var safeInlineMimes = map[string]bool{
@@ -182,11 +182,7 @@ func (m *Manager) handleAvatar(w http.ResponseWriter, r *http.Request) {
 	case ".gif":
 		contentType = "image/gif"
 	}
-	cacheControl := "public, max-age=300"
-	if r.URL.Query().Get("v") != "" {
-		cacheControl = "no-cache"
-	}
-	serveDiskFile(w, r, path, contentType, cacheControl)
+	serveDiskFile(w, r, path, contentType)
 }
 
 func (m *Manager) handleUpload(w http.ResponseWriter, r *http.Request) {
@@ -265,7 +261,7 @@ func (m *Manager) handleUpload(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(msg)
 }
 
-func serveDiskFile(w http.ResponseWriter, r *http.Request, path, contentType, cacheControl string) {
+func serveDiskFile(w http.ResponseWriter, r *http.Request, path, contentType string) {
 	f, err := os.Open(path)
 	if err != nil {
 		http.NotFound(w, r)
@@ -280,7 +276,7 @@ func serveDiskFile(w http.ResponseWriter, r *http.Request, path, contentType, ca
 	}
 
 	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	http.ServeContent(w, r, filepath.Base(path), info.ModTime(), f)

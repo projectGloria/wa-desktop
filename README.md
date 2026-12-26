@@ -78,9 +78,9 @@ For development with frontend hot reload, run `wails dev` from the same director
 
 ## Configuration
 
-Open **Settings** to change the theme, toggle desktop notifications, start minimized, load link previews automatically, or adjust the media cache. Defaults are the dark theme, notifications enabled, a visible window at startup, link previews only on request, and a 250 MB media cache.
+Open **Settings** to change the theme, toggle desktop notifications, start minimized, turn automatic automatic link previews off, or adjust the media cache. Defaults are the dark theme, notifications enabled, a visible window at startup, link previews on, and a 250 MB media cache.
 
-Loading a link preview contacts the linked site, which can then see your IP address. Links you type yourself are always previewed.
+A link preview contacts the linked site when the message appears, so that site can see your IP address. With previews off, each received link has a **Load preview** button instead. Links you type yourself are always previewed.
 
 Preferences are saved in `%APPDATA%\wa-desktop\config.json`. The same folder holds the linked session in `session.db`, message history in `cache.db`, and downloaded files in `media-cache\`.
 

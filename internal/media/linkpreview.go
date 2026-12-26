@@ -3,11 +3,13 @@ package media
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"image"
+	"image/color"
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
@@ -27,15 +29,27 @@ import (
 
 const (
 	linkPreviewCacheTTL = 7 * 24 * time.Hour
-	maxLinkHTMLBytes    = 512 << 10
-	maxLinkThumbBytes   = 2 << 20
-	maxLinkThumbPixels  = 16 << 20
+	// A preview without a picture is often a page that did not load properly, so it is tried again sooner.
+	linkPreviewRetryTTL = 10 * time.Minute
+
+	// Reddit, X, Instagram and others send their title and picture to link previewers, but an empty page to browsers.
+	previewUserAgent = "WhatsApp/2 (compatible; wa-desktop link preview)"
+	browserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+	maxLinkHTMLBytes   = 512 << 10
+	maxLinkThumbBytes  = 2 << 20
+	maxLinkThumbPixels = 16 << 20
+	maxLinkThumbSide   = 960
+
+	// Marks the picture of a Short that has no vertical thumbnail, so it is not looked for on every view.
+	wideShortsMark = "#wide"
 )
 
 var (
 	urlExtractRe = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s<>"'\)\]]+`)
 	metaTagRe    = regexp.MustCompile(`(?is)<meta\s+[^>]*>`)
 	metaAttrRe   = regexp.MustCompile(`(?is)([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
+	shortsPathRe = regexp.MustCompile(`^/shorts/([\w-]{6,20})/?$`)
 	titleTagRe   = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 )
 
@@ -127,6 +141,8 @@ func safeLinkHTTPClient() *http.Client {
 	tr := &http.Transport{
 		MaxIdleConns:    16,
 		IdleConnTimeout: 30 * time.Second,
+		// A custom dialer turns HTTP/2 off, and Instagram refuses previews without it.
+		ForceAttemptHTTP2: true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -167,7 +183,8 @@ func (m *Manager) CachedLinkPreview(ctx context.Context, rawURL string) (*store.
 	if err != nil || m.store == nil {
 		return nil, err
 	}
-	return m.store.GetLinkPreview(ctx, normURL)
+	lp, err := m.store.GetLinkPreview(ctx, normURL)
+	return withImageSize(lp), err
 }
 
 // FetchLinkPreview returns cached or freshly fetched OpenGraph/oEmbed metadata for rawURL.
@@ -179,17 +196,23 @@ func (m *Manager) FetchLinkPreview(ctx context.Context, rawURL string) (*store.L
 	}
 	domain := strings.TrimPrefix(strings.ToLower(parsed.Hostname()), "www.")
 
+	var stale *store.LinkPreview
 	if m.store != nil {
 		if cached, cErr := m.store.GetLinkPreview(ctx, normURL); cErr == nil && cached != nil {
-			if time.Since(time.Unix(cached.FetchedAt, 0)) < linkPreviewCacheTTL {
-				if cached.ImagePath != "" {
-					if _, sErr := os.Stat(cached.ImagePath); sErr != nil {
-						cached.ImagePath = ""
-						cached.HasImage = false
-					}
+			if cached.ImagePath != "" {
+				if _, sErr := os.Stat(cached.ImagePath); sErr != nil {
+					cached.ImagePath = ""
+					cached.HasImage = false
 				}
-				return cached, nil
 			}
+			ttl := linkPreviewCacheTTL
+			if cached.ImageURL == "" {
+				ttl = linkPreviewRetryTTL
+			}
+			if time.Since(time.Unix(cached.FetchedAt, 0)) < ttl && !hasOldShortsThumb(parsed, cached) {
+				return withImageSize(cached), nil
+			}
+			stale = cached
 		}
 	}
 
@@ -207,10 +230,28 @@ func (m *Manager) FetchLinkPreview(ctx context.Context, rawURL string) (*store.L
 	if m.linkInFlight == nil {
 		m.linkInFlight = make(map[string]*linkInFlightCall)
 	}
+	work := m.workCtx
+	if work.Err() != nil {
+		m.mu.Unlock()
+		return nil, work.Err()
+	}
+	m.workers.Add(1)
 	m.linkInFlight[normURL] = call
 	m.mu.Unlock()
 
 	go func() {
+		defer m.workers.Done()
+		select {
+		case m.linkSem <- struct{}{}:
+			defer func() { <-m.linkSem }()
+		case <-work.Done():
+			m.mu.Lock()
+			call.err = work.Err()
+			delete(m.linkInFlight, normURL)
+			close(call.done)
+			m.mu.Unlock()
+			return
+		}
 		lp := &store.LinkPreview{
 			URL:       normURL,
 			Domain:    domain,
@@ -219,7 +260,7 @@ func (m *Manager) FetchLinkPreview(ctx context.Context, rawURL string) (*store.L
 			FetchedAt: time.Now().Unix(),
 		}
 
-		fetchCtx, cancel := context.WithTimeout(m.opCtx(), 5*time.Second)
+		fetchCtx, cancel := context.WithTimeout(work, 8*time.Second)
 		defer cancel()
 
 		client := m.linkHTTPCli
@@ -246,8 +287,23 @@ func (m *Manager) FetchLinkPreview(ctx context.Context, rawURL string) (*store.L
 		}
 
 		if lp.Title == domain || lp.Description == "" {
-			if og, ogErr := fetchHTMLMeta(fetchCtx, client, normURL); ogErr == nil && og != nil {
+			og, ogErr := fetchPageMeta(fetchCtx, client, normURL)
+			pageURL := parsed
+			if ogErr == nil && og != nil {
 				fetchedMeta = true
+				// Share links lead to the real page.
+				if final, pErr := url.Parse(og.URL); pErr == nil {
+					pageURL = final
+				}
+			}
+			if isRedditPost(pageURL) {
+				// The page itself only says "From the pics community on Reddit".
+				if rd, rdErr := fetchRedditOEmbed(fetchCtx, client, pageURL); rdErr == nil && rd != nil {
+					fetchedMeta = true
+					lp.Title, lp.Description, lp.SiteName = rd.Title, rd.Description, rd.SiteName
+				}
+			}
+			if ogErr == nil && og != nil {
 				if og.Title != "" && lp.Title == domain {
 					lp.Title = og.Title
 				}
@@ -263,7 +319,16 @@ func (m *Manager) FetchLinkPreview(ctx context.Context, rawURL string) (*store.L
 			}
 		}
 
-		if lp.ImageURL != "" {
+		if id := shortsID(parsed); id != "" {
+			// The regular thumbnail of a Short is a wide picture with dark strips at the sides.
+			vertical := shortsThumbURL(id)
+			if imgPath, imgErr := m.downloadLinkThumb(fetchCtx, client, normURL, vertical); imgErr == nil {
+				lp.ImageURL, lp.ImagePath, lp.HasImage = vertical, imgPath, true
+			} else if lp.ImageURL != "" {
+				lp.ImageURL += wideShortsMark
+			}
+		}
+		if lp.ImageURL != "" && !lp.HasImage {
 			if imgPath, imgErr := m.downloadLinkThumb(fetchCtx, client, normURL, lp.ImageURL); imgErr == nil && imgPath != "" {
 				lp.ImagePath = imgPath
 				lp.HasImage = true
@@ -271,8 +336,11 @@ func (m *Manager) FetchLinkPreview(ctx context.Context, rawURL string) (*store.L
 		}
 
 		if m.store != nil && fetchedMeta {
-			_ = m.store.UpsertLinkPreview(m.opCtx(), *lp)
+			_ = m.store.UpsertLinkPreview(work, *lp)
+		} else if !fetchedMeta && stale != nil {
+			lp = stale
 		}
+		withImageSize(lp)
 
 		m.mu.Lock()
 		call.lp = lp
@@ -309,6 +377,53 @@ func isYouTubeHost(host string) bool {
 	return h == "youtube.com" || h == "m.youtube.com" || h == "music.youtube.com" || h == "youtu.be"
 }
 
+// shortsID returns the video id of a YouTube Shorts link, or "".
+func shortsID(u *url.URL) string {
+	if !isYouTubeHost(u.Hostname()) {
+		return ""
+	}
+	if m := shortsPathRe.FindStringSubmatch(u.Path); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+func shortsThumbURL(id string) string {
+	return "https://i.ytimg.com/vi/" + id + "/oardefault.jpg"
+}
+
+// hasOldShortsThumb reports whether a preview was cached before Shorts got vertical pictures.
+func hasOldShortsThumb(u *url.URL, lp *store.LinkPreview) bool {
+	id := shortsID(u)
+	return id != "" && lp.ImageURL != "" && lp.ImageURL != shortsThumbURL(id) && !strings.HasSuffix(lp.ImageURL, wideShortsMark)
+}
+
+// shrinkImage averages img down so that neither side is longer than maxSide.
+func shrinkImage(img image.Image, maxSide int) image.Image {
+	b := img.Bounds()
+	longest := max(b.Dx(), b.Dy())
+	if longest <= maxSide {
+		return img
+	}
+	w, h := max(1, b.Dx()*maxSide/longest), max(1, b.Dy()*maxSide/longest)
+	out := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		y0, y1 := b.Min.Y+y*b.Dy()/h, b.Min.Y+(y+1)*b.Dy()/h
+		for x := range w {
+			x0, x1 := b.Min.X+x*b.Dx()/w, b.Min.X+(x+1)*b.Dx()/w
+			var r, g, bl, a, n uint64
+			for sy := y0; sy < y1; sy++ {
+				for sx := x0; sx < x1; sx++ {
+					pr, pg, pb, pa := img.At(sx, sy).RGBA()
+					r, g, bl, a, n = r+uint64(pr), g+uint64(pg), bl+uint64(pb), a+uint64(pa), n+1
+				}
+			}
+			out.SetRGBA(x, y, color.RGBA{R: uint8(r / n >> 8), G: uint8(g / n >> 8), B: uint8(bl / n >> 8), A: uint8(a / n >> 8)})
+		}
+	}
+	return out
+}
+
 func fetchYouTubeOEmbed(ctx context.Context, client *http.Client, targetURL string) (*store.LinkPreview, error) {
 	endpoint := "https://www.youtube.com/oembed?format=json&url=" + url.QueryEscape(targetURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -339,12 +454,105 @@ func fetchYouTubeOEmbed(ctx context.Context, client *http.Client, targetURL stri
 	}, nil
 }
 
-func fetchHTMLMeta(ctx context.Context, client *http.Client, targetURL string) (*store.LinkPreview, error) {
+func isRedditPost(u *url.URL) bool {
+	host := strings.ToLower(u.Hostname())
+	return (host == "reddit.com" || strings.HasSuffix(host, ".reddit.com")) && strings.Contains(u.Path, "/comments/")
+}
+
+func fetchRedditOEmbed(ctx context.Context, client *http.Client, post *url.URL) (*store.LinkPreview, error) {
+	// Only the post itself: share links carry tracking parameters.
+	target := "https://www.reddit.com" + post.EscapedPath()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.reddit.com/oembed?url="+url.QueryEscape(target), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", previewUserAgent)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("reddit oembed http %d", resp.StatusCode)
+	}
+	var payload struct {
+		Title      string `json:"title"`
+		AuthorName string `json:"author_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&payload); err != nil {
+		return nil, err
+	}
+	title := strings.TrimSpace(payload.Title)
+	if title == "" {
+		return nil, errors.New("reddit oembed without a title")
+	}
+	var from []string
+	if parts := strings.Split(strings.Trim(post.Path, "/"), "/"); len(parts) > 1 && (parts[0] == "r" || parts[0] == "user") {
+		from = append(from, parts[0]+"/"+parts[1])
+	}
+	if payload.AuthorName != "" {
+		from = append(from, "u/"+payload.AuthorName)
+	}
+	return &store.LinkPreview{Title: title, Description: strings.Join(from, " · "), SiteName: "Reddit"}, nil
+}
+
+// fetchPageMeta reads a page as a link previewer, then as a browser for sites that only serve those.
+func fetchPageMeta(ctx context.Context, client *http.Client, targetURL string) (*store.LinkPreview, error) {
+	og, err := fetchHTMLMeta(ctx, client, targetURL, previewUserAgent)
+	if err == nil && og.Title != "" && (og.ImageURL != "" || og.Description != "") {
+		return og, nil
+	}
+	if other, oErr := fetchHTMLMeta(ctx, client, targetURL, browserUserAgent); oErr == nil {
+		if err != nil || og.Title == "" || other.ImageURL != "" || other.Description != "" {
+			return other, nil
+		}
+	}
+	return og, err
+}
+
+// withImageSize fills in the size of the stored picture, so the card can take its shape before it loads.
+func withImageSize(lp *store.LinkPreview) *store.LinkPreview {
+	if lp == nil || lp.ImagePath == "" || lp.ImageWidth > 0 {
+		return lp
+	}
+	f, err := os.Open(lp.ImagePath)
+	if err != nil {
+		return lp
+	}
+	defer func() { _ = f.Close() }()
+	header := make([]byte, 64<<10)
+	n, _ := io.ReadFull(f, header)
+	lp.ImageWidth, lp.ImageHeight = imageSize(header[:n])
+	return lp
+}
+
+// imageSize reads the size from the start of an image file. The standard library has no WebP support.
+func imageSize(raw []byte) (int, int) {
+	if len(raw) >= 30 && string(raw[:4]) == "RIFF" && string(raw[8:12]) == "WEBP" {
+		switch b := raw[20:]; string(raw[12:16]) {
+		case "VP8X":
+			return 1 + int(b[4]) + int(b[5])<<8 + int(b[6])<<16, 1 + int(b[7]) + int(b[8])<<8 + int(b[9])<<16
+		case "VP8L":
+			bits := binary.LittleEndian.Uint32(b[1:5])
+			return int(bits&0x3FFF) + 1, int(bits>>14&0x3FFF) + 1
+		case "VP8 ":
+			return int(binary.LittleEndian.Uint16(b[6:]) & 0x3FFF), int(binary.LittleEndian.Uint16(b[8:]) & 0x3FFF)
+		}
+		return 0, 0
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return 0, 0
+	}
+	return cfg.Width, cfg.Height
+}
+
+func fetchHTMLMeta(ctx context.Context, client *http.Client, targetURL, userAgent string) (*store.LinkPreview, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -355,6 +563,14 @@ func fetchHTMLMeta(ctx context.Context, client *http.Client, targetURL string) (
 		return nil, fmt.Errorf("http %d", resp.StatusCode)
 	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	finalURL := targetURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+	if strings.HasPrefix(ct, "image/") {
+		// The link is the picture itself.
+		return &store.LinkPreview{URL: finalURL, ImageURL: finalURL}, nil
+	}
 	if ct != "" && !strings.Contains(ct, "text/html") && !strings.Contains(ct, "application/xhtml") {
 		return nil, errors.New("non-html content")
 	}
@@ -362,7 +578,9 @@ func fetchHTMLMeta(ctx context.Context, client *http.Client, targetURL string) (
 	if err != nil {
 		return nil, err
 	}
-	return parseHTMLMeta(string(bodyBytes), targetURL), nil
+	meta := parseHTMLMeta(string(bodyBytes), finalURL)
+	meta.URL = finalURL
+	return meta, nil
 }
 
 func parseHTMLMeta(htmlStr, pageURL string) *store.LinkPreview {
@@ -433,7 +651,7 @@ func (m *Manager) downloadLinkThumb(ctx context.Context, client *http.Client, pa
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+	req.Header.Set("User-Agent", previewUserAgent)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -452,14 +670,12 @@ func (m *Manager) downloadLinkThumb(ctx context.Context, client *http.Client, pa
 		return "", errors.New("failed to read link thumb")
 	}
 	// A tiny file can declare enormous dimensions, so check them before decoding.
-	if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(raw)); cfgErr == nil {
-		if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxLinkThumbPixels {
-			return "", fmt.Errorf("link thumb dimensions too large (%dx%d)", cfg.Width, cfg.Height)
-		}
+	if width, height := imageSize(raw); int64(width)*int64(height) > maxLinkThumbPixels {
+		return "", fmt.Errorf("link thumb dimensions too large (%dx%d)", width, height)
 	}
 	if img, _, decErr := image.Decode(bytes.NewReader(raw)); decErr == nil && img != nil {
 		var buf bytes.Buffer
-		if encErr := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); encErr == nil && buf.Len() > 0 {
+		if encErr := jpeg.Encode(&buf, shrinkImage(img, maxLinkThumbSide), &jpeg.Options{Quality: 85}); encErr == nil && buf.Len() > 0 {
 			raw = buf.Bytes()
 		}
 	}
@@ -480,5 +696,6 @@ func (m *Manager) downloadLinkThumb(ctx context.Context, client *http.Client, pa
 		_ = os.Remove(tmp)
 		return "", err
 	}
+	m.ScheduleEviction()
 	return dst, nil
 }

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
@@ -47,6 +48,7 @@ type App struct {
 
 	uiMu            sync.RWMutex
 	activeChatID    string
+	signedOut       atomic.Bool
 	windowVisible   atomic.Bool
 	windowFocused   atomic.Bool
 	notifReady      atomic.Bool
@@ -126,6 +128,10 @@ func (a *App) initBackend() {
 	sessionDB := filepath.Join(dataDir, "session.db")
 	mgr, err := wa.NewManager(a.ctx, sessionDB, cache, wa.Callbacks{
 		OnStatus: func(s wa.Status) {
+			a.signedOut.Store(s.State == wa.StateLoggedOut)
+			if s.State == wa.StateLoggedOut {
+				a.scheduleTrayUnread()
+			}
 			a.emit(eventWAStatus, s)
 		},
 		OnQR: func(q wa.QREvent) {
@@ -171,11 +177,11 @@ func (a *App) initBackend() {
 			}
 			return lp, mediaMgr.ReadLinkThumbBytes(lp)
 		},
-		OnClearMedia: func() {
-			if err := mediaMgr.ClearAll(); err != nil {
-				log.Printf("app: clear account media failed: %v", err)
-			}
+		OnClearMedia: func() error {
+			a.cancelAttachmentDrafts()
+			return mediaMgr.ClearAll()
 		},
+		OnMediaSaved: mediaMgr.ScheduleEviction,
 	})
 	if err != nil {
 		mediaMgr.Close()
@@ -185,6 +191,16 @@ func (a *App) initBackend() {
 	}
 
 	mediaMgr.SetBackend(mgr)
+	if err = mgr.PrepareCache(a.ctx); err == nil {
+		err = cache.Expire(a.ctx, time.Now().Unix(), nil)
+	}
+	if err != nil {
+		mgr.Close()
+		mediaMgr.Close()
+		_ = cache.Close()
+		a.failInit(fmt.Errorf("account cleanup failed, restart to retry: %w", err))
+		return
+	}
 
 	a.mu.Lock()
 	if a.shuttingDown {
@@ -199,6 +215,7 @@ func (a *App) initBackend() {
 	a.waMgr = mgr
 	a.mu.Unlock()
 
+	go a.expiryWorker(a.ctx, cache)
 	a.emit(eventWAReady, true)
 	a.scheduleTrayUnread()
 
@@ -322,12 +339,24 @@ func (a *App) Logout() error {
 }
 
 // GetChats returns a cursor-paginated page of chats from the local SQLite cache.
-func (a *App) GetChats(beforeTS int64, beforeID string, limit int) ([]store.Chat, error) {
+func (a *App) ArchivedCount() (int, error) {
+	st, err := a.store()
+	if err != nil {
+		return 0, err
+	}
+	return st.ArchivedCount(a.ctx)
+}
+
+func (a *App) GetChats(beforeTS int64, beforeID string, limit int, archived bool) ([]store.Chat, error) {
 	st, err := a.store()
 	if err != nil {
 		return nil, err
 	}
-	chats, err := st.ListChats(a.ctx, beforeTS, beforeID, limit)
+	folder := 0
+	if archived {
+		folder = 1
+	}
+	chats, err := st.ListFolder(a.ctx, beforeTS, beforeID, limit, folder)
 	if err != nil {
 		return nil, err
 	}
@@ -409,6 +438,23 @@ func (a *App) GetMessages(chatID string, beforeTS int64, beforeID string, limit 
 	return msgs, nil
 }
 
+func (a *App) GetMessage(chatID, id string) (*store.Message, error) {
+	st, err := a.store()
+	if err != nil {
+		return nil, err
+	}
+	msg, err := st.GetMessage(a.ctx, chatID, id)
+	if err != nil || msg == nil {
+		return msg, err
+	}
+	if mgr, err := a.manager(); err == nil {
+		list := []store.Message{*msg}
+		mgr.ResolveMessageNames(a.ctx, list)
+		return &list[0], nil
+	}
+	return msg, nil
+}
+
 // GetContact returns a cached contact record by JID.
 func (a *App) GetContact(jid string) (*store.Contact, error) {
 	st, err := a.store()
@@ -428,12 +474,12 @@ func (a *App) GetCacheStats() (store.Stats, error) {
 }
 
 // SendMessage sends a text message (optionally replying to replyToID) and returns the stored message.
-func (a *App) SendMessage(chatID, text, replyToID string) (store.Message, error) {
+func (a *App) SendMessage(chatID, text, replyToID, owner string, preview bool) (store.Message, error) {
 	mgr, err := a.manager()
 	if err != nil {
 		return store.Message{}, err
 	}
-	return mgr.SendText(a.ctx, chatID, text, replyToID)
+	return mgr.SendText(a.ctx, chatID, text, replyToID, owner, preview)
 }
 
 // SendTyping notifies WhatsApp that the user is composing or paused in chatID.
@@ -470,8 +516,32 @@ func (a *App) manager() (*wa.Manager, error) {
 func (a *App) store() (*store.Store, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.signedOut.Load() {
+		return nil, errors.New("no linked account")
+	}
 	if a.cache == nil {
 		return nil, errors.New("local cache is still initializing")
 	}
 	return a.cache, nil
+}
+
+func (a *App) expiryWorker(ctx context.Context, cache *store.Store) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			if a.isShuttingDown() {
+				return
+			}
+			if err := cache.Expire(ctx, now.Unix(), func(chat, id string) {
+				a.emit(eventWAMessage, wa.MessageEvent{ChatID: chat, MessageID: id})
+				a.scheduleTrayUnread()
+			}); err != nil {
+				log.Printf("expire messages: %v", err)
+			}
+		}
+	}
 }

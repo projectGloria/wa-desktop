@@ -1,4 +1,4 @@
-import { EventsOn } from '../../../wailsjs/runtime/runtime'
+import { ClipboardSetText, EventsOn } from '../../../wailsjs/runtime/runtime'
 import {
   ClearCustomAvatar,
   ClearMediaCache,
@@ -10,6 +10,8 @@ import {
   GetCacheStats,
   GetChat,
   GetChats,
+  ArchivedCount,
+  GetMessage,
   GetConnectionStatus,
   GetContact,
   GetContactInfo,
@@ -192,8 +194,13 @@ export function getCacheStats(): Promise<CacheStats> {
   return GetCacheStats()
 }
 
-export function getChats(beforeTs = 0, beforeId = '', limit = 50): Promise<store.Chat[]> {
-  return GetChats(beforeTs, beforeId, limit)
+export const archivedCount = ArchivedCount
+export function getMessage(chatId: string, id: string): Promise<store.Message | null> {
+  return GetMessage(chatId, id)
+}
+
+export function getChats(beforeTs = 0, beforeId = '', limit = 50, archived = false): Promise<store.Chat[]> {
+  return GetChats(beforeTs, beforeId, limit, archived)
 }
 
 export function getChat(chatId: string): Promise<store.Chat | null> {
@@ -220,9 +227,11 @@ export function getContact(jid: string): Promise<store.Contact> {
 export function sendMessage(
   chatId: string,
   text: string,
-  replyToId = '',
+  replyToId: string,
+  owner: string,
+  preview: boolean,
 ): Promise<store.Message> {
-  return SendMessage(chatId, text, replyToId)
+  return SendMessage(chatId, text, replyToId, owner, preview)
 }
 
 export function sendTyping(chatId: string, typing: boolean): Promise<void> {
@@ -508,8 +517,13 @@ export function openExternalURL(rawURL: string): Promise<void> {
   return OpenExternalURL(rawURL)
 }
 
-export function linkThumbUrl(rawURL: string): string {
-  const q = new URLSearchParams({ url: rawURL })
+export async function copyText(text: string): Promise<void> {
+  if (!(await ClipboardSetText(text))) throw new Error('Could not copy')
+}
+
+/** The version changes with each fetch, so a refreshed picture replaces the one the browser kept. */
+export function linkThumbUrl(rawURL: string, version = 0): string {
+  const q = new URLSearchParams({ url: rawURL, v: String(version) })
   return `/media/link-thumb?${q.toString()}`
 }
 

@@ -1,8 +1,9 @@
 <script lang="ts">
   import type { store } from '../../../wailsjs/go/models'
-  import { mediaFileUrl, mediaThumbUrl, openExternalURL } from '../api/wa'
+  import { copyText, mediaFileUrl, mediaThumbUrl, openExternalURL } from '../api/wa'
   import { replyAuthorFallback, formatJidLabel, formatTime, senderColor } from '../utils/format'
   import { countOnlyEmoji } from '../utils/emoji'
+  import { cleanLink, shortLinkText } from '../utils/link'
   import Icon from './Icon.svelte'
   import LinkPreviewCard from './LinkPreviewCard.svelte'
   import MediaContent from './MediaContent.svelte'
@@ -132,14 +133,28 @@
   let vertical = $state(false)
   let edge = $state<'' | 'top' | 'bottom'>('')
 
-  // Five 24px buttons with 2px gaps: a shorter bubble has no room for the column.
-  const ACTIONS_LENGTH = 128
+  let copyMenuOpen = $state(false)
+  let copyState = $state<'' | 'done' | 'failed'>('')
+  let copyTimer: ReturnType<typeof setTimeout> | undefined
+
+  async function copy(text: string): Promise<void> {
+    copyMenuOpen = false
+    try {
+      await copyText(text)
+      copyState = 'done'
+    } catch {
+      copyState = 'failed'
+    }
+    clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => (copyState = ''), 1500)
+  }
+
 
   // The buttons follow the shape of the message: a column beside a tall or squarish one, a row beside a wide one.
   function orientActions(): void {
-    if (!bubbleEl || reactPickerOpen || deleteMenuOpen) return
+    if (!bubbleEl || reactPickerOpen || deleteMenuOpen || copyMenuOpen) return
     const { offsetWidth, offsetHeight } = bubbleEl
-    vertical = offsetHeight >= ACTIONS_LENGTH && offsetHeight >= offsetWidth * 0.8
+    vertical = offsetHeight >= actionsLength && offsetHeight >= offsetWidth * 0.8
   }
 
   // Popovers open upwards and towards the bubble unless the message pane would cut them off.
@@ -173,9 +188,31 @@
     Boolean(message.body) &&
       !(message.type === 'document' && message.media?.fileName && message.body === message.media.fileName),
   )
+  let plainText = $derived(
+    showBody ? bodySegments.map((s) => (s.kind === 'mention' ? s.label : s.text)).join('') : '',
+  )
+  let copyable = $derived(!message.deleted && plainText.trim() !== '')
+  let hasLinks = $derived(bodyLinks.length > 0)
+  let copyTitle = $derived(
+    copyState === 'done' ? 'Copied'
+      : copyState === 'failed' ? 'Couldn’t copy. Try again'
+        : hasLinks ? 'Copy' : 'Copy message',
+  )
+
+  // 24px buttons with 2px gaps: a shorter bubble has no room for the column.
+  let actionsLength = $derived(26 * (copyable ? 6 : 5) - 2)
   // Emoji on their own stand free like a sticker. A reply keeps its bubble to hold the quote.
   let emojiCount = $derived(
     isMedia || message.deleted || message.replyToId ? 0 : countOnlyEmoji(message.body),
+  )
+  let inlineMeta = $derived(
+    !isSticker && emojiCount === 0 && bodyLinks.length === 0 && (message.deleted || showBody),
+  )
+  let mediaOverlayMeta = $derived(
+    !message.deleted && message.type === 'image' && !showBody && !message.replyToId && bodyLinks.length === 0,
+  )
+  let tightMedia = $derived(
+    !message.deleted && (message.type === 'image' || message.type === 'video') && !message.replyToId,
   )
   let quoteAuthor = $derived(
     selfIDs.includes((message.replyToSender || '').split('@')[0])
@@ -214,6 +251,64 @@
   }
 </script>
 
+{#snippet metaContent()}
+  {#if message.edited}
+    <span class="edited">edited</span>
+  {/if}
+  <span class="time">{formatTime(message.timestamp)}</span>
+  {#if message.fromMe}
+    <span
+      class="ticks"
+      class:read={message.status === 'read' || message.status === 'played'}
+      class:failed={message.status === 'failed'}
+      title={message.status || 'sent'}
+    >
+      {#if message.status === 'failed'}
+        !
+      {:else if message.status === 'pending'}
+        ◷
+      {:else if message.status === 'read' || message.status === 'played' || message.status === 'delivered'}
+        ✓✓
+      {:else}
+        ✓
+      {/if}
+    </span>
+  {/if}
+{/snippet}
+
+{#snippet copyButton()}
+  {#if copyable}
+    <div class="popover-anchor">
+      <button
+        type="button"
+        class="action-btn"
+        title={copyTitle}
+        aria-label={copyTitle}
+        onclick={(e) => {
+          if (!hasLinks) {
+            void copy(plainText)
+            return
+          }
+          placePopover(e)
+          copyMenuOpen = !copyMenuOpen
+          reactPickerOpen = false
+          deleteMenuOpen = false
+        }}
+      >
+        <Icon name={copyState === 'done' ? 'check' : 'copy'} size={16} />
+      </button>
+      {#if copyMenuOpen}
+        <div class="mini-menu" class:right={alignRight} class:left={!alignRight} class:below={openBelow && !vertical} class:edge-top={edge === 'top'} class:edge-bottom={edge === 'bottom'}>
+          <button type="button" onclick={() => copy(message.body)}>Copy original message</button>
+          {#each bodyLinks as link, i}
+            <button type="button" onclick={() => copy(cleanLink(link))}>Copy clean link{bodyLinks.length > 1 ? ' ' + (i + 1) : ''}</button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
 <div
   class="msg-row"
   class:from-me={message.fromMe}
@@ -224,11 +319,12 @@
   onmouseleave={() => {
     reactPickerOpen = false
     deleteMenuOpen = false
+    copyMenuOpen = false
   }}
   role="presentation"
 >
   {#if message.fromMe && !message.deleted}
-    <div class="actions" class:vertical>
+    <div class="actions" class:vertical style:--actions-length="{actionsLength}px">
       {#if onDelete}
         <div class="popover-anchor">
           <button
@@ -239,6 +335,7 @@
             onclick={(e) => {
               placePopover(e)
               deleteMenuOpen = !deleteMenuOpen
+              copyMenuOpen = false
               reactPickerOpen = false
             }}
           >
@@ -264,6 +361,7 @@
             onclick={(e) => {
               placePopover(e)
               reactPickerOpen = !reactPickerOpen
+              copyMenuOpen = false
               deleteMenuOpen = false
             }}
           >
@@ -289,6 +387,7 @@
           <Icon name="info" size={16} />
         </button>
       {/if}
+      {@render copyButton()}
       {#if onForward}
         <button
           type="button"
@@ -315,14 +414,14 @@
   {/if}
 
   <div class="bubble-wrap" class:from-me={message.fromMe}>
-    <div bind:this={bubbleEl} class="bubble" class:from-me={message.fromMe} class:grouped class:sticker={isSticker || emojiCount > 0} class:emoji-only={emojiCount > 0}>
+    <div bind:this={bubbleEl} class="bubble" class:from-me={message.fromMe} class:grouped class:sticker={isSticker || emojiCount > 0} class:emoji-only={emojiCount > 0} class:tight-media={tightMedia}>
       {#if showSender}
         <div class="sender" style:color="color-mix(in srgb, {senderColor(message.senderJid)} var(--sender-mix), #000)">
           {senderLabel}
         </div>
       {/if}
 
-      {#if message.replyToId}
+      {#if message.replyToId && !message.deleted}
         <div
           class="quote"
           class:quote-has-link={Boolean(quoteLink && !quoteThumbSrc)}
@@ -339,11 +438,12 @@
                     <a
                       class="msg-link"
                       href={seg.href}
+                  title={seg.href}
                       onclick={(e) => {
                         e.preventDefault()
                         e.stopPropagation()
                         void openExternalURL(seg.href)
-                      }}>{seg.text}</a
+                      }}>{shortLinkText(seg.href)}</a
                     >
                   {:else}
                     {seg.text}
@@ -375,7 +475,12 @@
       {/if}
 
       {#if message.deleted}
-        <p class="body deleted">This message was deleted</p>
+        <p class="body deleted">
+          This message was deleted
+          {#if inlineMeta}
+            <span class="meta meta-inline">{@render metaContent()}</span>
+          {/if}
+        </p>
       {:else}
         {#if isMedia}
           <MediaContent {message} {onOpenLightbox} {onMediaLoaded} />
@@ -389,15 +494,19 @@
                 <a
                   class="msg-link"
                   href={seg.href}
+                  title={seg.href}
                   onclick={(e) => {
                     e.preventDefault()
                     void openExternalURL(seg.href)
-                  }}>{seg.text}</a
+                  }}>{shortLinkText(seg.href)}</a
                 >
               {:else}
                 {seg.text}
               {/if}
             {/each}
+            {#if inlineMeta}
+              <span class="meta meta-inline">{@render metaContent()}</span>
+            {/if}
           </p>
         {/if}
         {#each bodyLinks as href (href)}
@@ -405,30 +514,11 @@
         {/each}
       {/if}
 
-      <div class="meta">
-        {#if message.edited}
-          <span class="edited">edited</span>
-        {/if}
-        <span class="time">{formatTime(message.timestamp)}</span>
-        {#if message.fromMe}
-          <span
-            class="ticks"
-            class:read={message.status === 'read' || message.status === 'played'}
-            class:failed={message.status === 'failed'}
-            title={message.status || 'sent'}
-          >
-            {#if message.status === 'failed'}
-              !
-            {:else if message.status === 'pending'}
-              ◷
-            {:else if message.status === 'read' || message.status === 'played' || message.status === 'delivered'}
-              ✓✓
-            {:else}
-              ✓
-            {/if}
-          </span>
-        {/if}
-      </div>
+      {#if !inlineMeta}
+        <div class="meta" class:meta-overlay={mediaOverlayMeta}>
+          {@render metaContent()}
+        </div>
+      {/if}
     </div>
 
     {#if reactionGroups.length > 0 && !message.deleted}
@@ -452,7 +542,7 @@
   </div>
 
   {#if !message.fromMe && !message.deleted}
-    <div class="actions" class:vertical>
+    <div class="actions" class:vertical style:--actions-length="{actionsLength}px">
       {#if onReply}
         <button
           type="button"
@@ -474,6 +564,7 @@
             onclick={(e) => {
               placePopover(e)
               reactPickerOpen = !reactPickerOpen
+              copyMenuOpen = false
               deleteMenuOpen = false
             }}
           >
@@ -498,6 +589,7 @@
             onclick={(e) => {
               placePopover(e)
               deleteMenuOpen = !deleteMenuOpen
+              copyMenuOpen = false
               reactPickerOpen = false
             }}
           >
@@ -510,6 +602,7 @@
           {/if}
         </div>
       {/if}
+      {@render copyButton()}
       {#if onForward}
         <button
           type="button"
@@ -542,15 +635,15 @@
     align-items: center;
     justify-content: flex-start;
     gap: 4px;
-    padding: 5px 20px 4px;
+    padding: 5px 20px 2px;
   }
 
   .msg-row.grouped {
-    padding-top: 2px;
+    padding-top: 1px;
   }
 
   .msg-row.has-reactions {
-    padding-bottom: 8px;
+    padding-bottom: 6px;
   }
 
   .msg-row.from-me {
@@ -569,11 +662,11 @@
   /* The margin keeps the width of the row layout, so the message never reflows on hover. */
   .actions.vertical {
     flex-direction: column;
-    margin-right: 104px;
+    margin-right: calc(var(--actions-length) - 24px);
   }
 
   .msg-row.from-me .actions.vertical {
-    margin: 0 0 0 104px;
+    margin: 0 0 0 calc(var(--actions-length) - 24px);
   }
 
   .msg-row:hover .actions,
@@ -745,15 +838,64 @@
     align-items: flex-end;
   }
 
+  /* A preview card fills its bubble, so the bubble sets the width. */
+  .bubble-wrap:has(:global(.link-card)) {
+    width: min(330px, 68%);
+    max-width: min(330px, 68%);
+  }
+
+  .bubble-wrap:has(:global(.link-card.compact)) {
+    width: auto;
+    min-width: min(260px, 68%);
+    max-width: min(380px, 68%);
+  }
+
+  /* Narrow enough to show a vertical picture whole. */
+  .bubble-wrap:has(:global(.link-card.tall)) {
+    width: min(250px, 68%);
+    max-width: min(250px, 68%);
+  }
+
+  .bubble-wrap:has(:global(.link-card)) .bubble {
+    width: 100%;
+    align-self: stretch;
+  }
+
   .bubble {
+    position: relative;
     max-width: 100%;
-    min-width: 84px;
-    padding: 6px 10px 5px;
-    border-radius: 8px;
+    min-width: 0;
+    padding: 5px 9px 6px;
+    border-radius: 10px;
     background-color: var(--bubble-in);
     color: var(--text-primary);
     user-select: text;
     box-shadow: 0 1px 0.5px rgba(0, 0, 0, 0.18);
+  }
+
+  .bubble:not(.grouped):not(.from-me):not(.sticker) {
+    border-top-left-radius: 3px;
+  }
+
+  .bubble:not(.grouped).from-me:not(.sticker) {
+    border-top-right-radius: 3px;
+  }
+
+  .bubble.tight-media {
+    padding: 4px;
+  }
+
+  .bubble.tight-media .sender {
+    padding: 2px 5px 3px;
+    margin-bottom: 0;
+  }
+
+  .bubble.tight-media .body {
+    padding: 4px 5px 1px;
+  }
+
+  .bubble.tight-media > .meta:not(.meta-overlay) {
+    padding: 2px 5px 1px;
   }
 
   .bubble.from-me {
@@ -826,15 +968,15 @@
   }
 
   .quote {
-    margin: 2px 0 6px;
-    padding: 5px 8px;
+    margin: 0 0 4px;
+    padding: 4px 8px;
     border-left: 3px solid var(--accent);
-    border-radius: 4px;
+    border-radius: 6px;
     background-color: var(--tint);
     font-size: 12px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
   }
 
   .quote-top {
@@ -861,7 +1003,8 @@
   .msg-link {
     color: var(--link);
     text-decoration: underline;
-    word-break: break-all;
+    word-break: normal;
+    overflow-wrap: anywhere;
   }
 
   .msg-link:hover {
@@ -872,6 +1015,7 @@
     font-weight: 600;
     color: var(--text-primary);
     margin-bottom: 1px;
+    line-height: 1.25;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -881,7 +1025,7 @@
     color: var(--text-secondary);
     white-space: pre-wrap;
     word-break: break-word;
-    line-height: 1.4;
+    line-height: 1.3;
     display: -webkit-box;
     -webkit-line-clamp: 4;
     line-clamp: 4;
@@ -889,16 +1033,18 @@
     overflow: hidden;
   }
 
-  .quote :global(.link-card) {
-    max-width: 100%;
-  }
-
   .body {
     margin: 0;
     font-size: 14px;
-    line-height: 1.4;
+    line-height: 1.38;
     white-space: pre-wrap;
     word-break: break-word;
+  }
+
+  .body::after {
+    content: '';
+    display: block;
+    clear: both;
   }
 
   .body.deleted {
@@ -926,6 +1072,26 @@
     margin-top: 2px;
     font-size: 11px;
     color: var(--text-secondary);
+    user-select: none;
+  }
+
+  .meta-inline {
+    display: inline-flex;
+    float: right;
+    margin: 5px 0 -2px 10px;
+    line-height: 1;
+  }
+
+  .meta-overlay {
+    position: absolute;
+    right: 8px;
+    bottom: 8px;
+    margin-top: 0;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.56);
+    color: #fff;
+    --link: #8ce0ff;
   }
 
   .edited {

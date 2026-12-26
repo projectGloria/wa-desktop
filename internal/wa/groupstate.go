@@ -131,12 +131,19 @@ func (m *Manager) queueGroupReceipts(cli *whatsmeow.Client, chat types.JID, chat
 	for _, id := range ids {
 		pending[id] = struct{}{}
 	}
-	m.mu.Unlock()
 	if running {
+		m.mu.Unlock()
 		return
 	}
-
+	if m.closed || m.client != cli {
+		delete(m.groupReceipts, chatID)
+		m.mu.Unlock()
+		return
+	}
+	m.jobs.Add(1)
+	m.mu.Unlock()
 	go func() {
+		defer m.jobs.Done()
 		for {
 			m.mu.Lock()
 			batch := m.groupReceipts[chatID]

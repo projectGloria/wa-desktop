@@ -2,6 +2,7 @@ package wa
 
 import (
 	"strings"
+	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
@@ -269,6 +270,29 @@ func parseMessageEvent(evt *events.Message) (store.Message, *store.MediaRecord, 
 		return store.Message{}, nil, nil, "", false
 	}
 
+	web := evt.SourceWebMsg
+	seconds := ctxInfo.GetExpiration()
+	if seconds == 0 {
+		seconds = web.GetEphemeralDuration()
+	}
+	if seconds > 0 {
+		start := int64(web.GetEphemeralStartTimestamp())
+		if start <= 0 {
+			start = ts
+		}
+		msg.ExpiresAt = start + int64(seconds)
+	}
+	if end := int64(web.GetEphemeralExpirationTimestamp()); end > 0 && (msg.ExpiresAt == 0 || end < msg.ExpiresAt) {
+		msg.ExpiresAt = end
+	}
+	if msg.ExpiresAt > 0 {
+		if msg.ExpiresAt <= time.Now().Unix() {
+			return store.Message{}, nil, nil, "", false
+		}
+	} else if evt.IsEphemeral && !msg.Deleted {
+		// The device did not supply a reliable retention deadline.
+		return store.Message{}, nil, nil, "", false
+	}
 	if ctxInfo != nil && ctxInfo.GetStanzaID() != "" {
 		msg.ReplyToID = ctxInfo.GetStanzaID()
 		if p := ctxInfo.GetParticipant(); p != "" {
