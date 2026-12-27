@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { store } from '../../../wailsjs/go/models'
-  import { copyText, mediaFileUrl, mediaThumbUrl, openExternalURL } from '../api/wa'
+  import { copyText, mediaFileUrl, mediaThumbUrl, openExternalURL, saveMediaAs } from '../api/wa'
+  import { chatsStore } from '../stores/chats.svelte'
   import { replyAuthorFallback, formatJidLabel, formatTime, senderColor } from '../utils/format'
   import { countOnlyEmoji } from '../utils/emoji'
   import { cleanLink, shortLinkText } from '../utils/link'
@@ -21,7 +22,8 @@
     onDelete?: (message: store.Message, forEveryone: boolean) => void
     onForward?: (message: store.Message) => void
     onInfo?: (message: store.Message) => void
-    onOpenLightbox?: (url: string, caption: string) => void
+    onOpenLightbox: () => void
+    onEdit: () => void
     onMediaLoaded?: () => void
   }
 
@@ -37,6 +39,7 @@
     onForward,
     onInfo,
     onOpenLightbox,
+    onEdit,
     onMediaLoaded,
   }: Props = $props()
 
@@ -199,8 +202,32 @@
         : hasLinks ? 'Copy' : 'Copy message',
   )
 
+  let saving = $state(false)
+  async function saveAttachment(): Promise<void> {
+    saving = true
+    try {
+      if (await saveMediaAs(message.chatId, message.id)) chatsStore.showToast('Attachment saved')
+    } catch (err) {
+      chatsStore.showToast(`Could not save attachment: ${err instanceof Error ? err.message : String(err)}`, true)
+    } finally {
+      saving = false
+    }
+  }
+
+  let editable = $state(false)
+  $effect(() => {
+    // Match whatsmeow.EditWindow. The backend checks eligibility again on save.
+    const remaining = message.timestamp * 1000 + 20 * 60_000 - Date.now()
+    const eligible = message.fromMe && !message.deleted && message.type === 'text' &&
+      message.status !== 'failed' && message.status !== 'pending' && remaining > 0
+    editable = eligible
+    if (eligible) {
+      const timer = setTimeout(() => (editable = false), remaining)
+      return () => clearTimeout(timer)
+    }
+  })
   // 24px buttons with 2px gaps: a shorter bubble has no room for the column.
-  let actionsLength = $derived(26 * (copyable ? 6 : 5) - 2)
+  let actionsLength = $derived(26 * (5 + Number(copyable) + Number(isMedia) + Number(editable)) - 2)
   // Emoji on their own stand free like a sticker. A reply keeps its bubble to hold the quote.
   let emojiCount = $derived(
     isMedia || message.deleted || message.replyToId ? 0 : countOnlyEmoji(message.body),
@@ -276,6 +303,21 @@
   {/if}
 {/snippet}
 
+{#snippet saveButton()}
+  {#if isMedia}
+    <button
+      type="button"
+      class="action-btn"
+      title={saving ? 'Saving…' : 'Download attachment (Save as…)'}
+      aria-label={saving ? 'Saving attachment' : 'Download attachment'}
+      disabled={saving}
+      onclick={saveAttachment}
+    >
+      {#if saving}…{:else}<Icon name="download" size={16} />{/if}
+    </button>
+  {/if}
+{/snippet}
+
 {#snippet copyButton()}
   {#if copyable}
     <div class="popover-anchor">
@@ -325,6 +367,11 @@
 >
   {#if message.fromMe && !message.deleted}
     <div class="actions" class:vertical style:--actions-length="{actionsLength}px">
+      {#if editable}
+        <button type="button" class="action-btn" title="Edit message" aria-label="Edit message" onclick={onEdit}>
+          <Icon name="edit" size={16} />
+        </button>
+      {/if}
       {#if onDelete}
         <div class="popover-anchor">
           <button
@@ -388,6 +435,7 @@
         </button>
       {/if}
       {@render copyButton()}
+      {@render saveButton()}
       {#if onForward}
         <button
           type="button"
@@ -603,6 +651,7 @@
         </div>
       {/if}
       {@render copyButton()}
+      {@render saveButton()}
       {#if onForward}
         <button
           type="button"

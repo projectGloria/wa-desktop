@@ -20,9 +20,10 @@
     onOpenSearch: () => void
     onOpenCustomize: () => void
     onPreviewLightbox: (url: string, caption: string) => void
+    onViewMedia: (item: store.Message) => void
   }
 
-  let { chat, onClose, onOpenSearch, onOpenCustomize, onPreviewLightbox }: Props = $props()
+  let { chat, onClose, onOpenSearch, onOpenCustomize, onPreviewLightbox, onViewMedia }: Props = $props()
 
   let info = $state<wa.ContactInfo | null>(null)
   let loading = $state(false)
@@ -202,13 +203,8 @@
               <button
                 type="button"
                 class="media-tile"
-                onclick={() => {
-                  if (isVideo) {
-                    void chatsStore.openMedia(item.chatId, item.id)
-                  } else {
-                    onPreviewLightbox(mediaFileUrl(item.chatId, item.id, true), item.body || '')
-                  }
-                }}
+                aria-label={isVideo ? 'Open video' : 'Open photo'}
+                onclick={() => onViewMedia(item)}
               >
                 {#if thumb}
                   <img src={thumb} alt={item.body || item.type} loading="lazy" />

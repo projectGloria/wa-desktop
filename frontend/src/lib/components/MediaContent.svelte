@@ -6,7 +6,7 @@
 
   interface Props {
     message: store.Message
-    onOpenLightbox?: (url: string, caption: string) => void
+    onOpenLightbox: () => void
     onMediaLoaded?: () => void
   }
 
@@ -90,7 +90,7 @@
       <button
         type="button"
         class="img-btn"
-        onclick={() => onOpenLightbox?.(fileUrl, message.body || '')}
+        onclick={onOpenLightbox}
         aria-label="Open photo"
       >
         <img
@@ -149,22 +149,31 @@
     {#if status === 'error'}
       <button type="button" class="action-pill" onclick={triggerDownload}>Retry animation</button>
     {:else}
-      <video class="sticker-img" src={fileUrl} autoplay muted loop playsinline
-        aria-label="Animated GIF"
-        onloadedmetadata={() => {
-          localFailed = false
-          onMediaLoaded?.()
-        }}
-        onerror={() => {
-          localFailed = true
-          onMediaLoaded?.()
-        }}>
-        <track kind="captions" />
-      </video>
+      <button type="button" class="img-btn" aria-label="Open animation" onclick={onOpenLightbox}>
+        <video class="sticker-img" src={fileUrl} autoplay muted loop playsinline
+          aria-label="Animated GIF"
+          onloadedmetadata={() => {
+            localFailed = false
+            onMediaLoaded?.()
+          }}
+          onerror={() => {
+            localFailed = true
+            onMediaLoaded?.()
+          }}>
+          <track kind="captions" />
+        </video>
+      </button>
     {/if}
   </div>
 {:else if message.type === 'video'}
   <div class="video-box">
+    <button type="button" class="video-open-btn viewer-btn" title="Open media viewer" aria-label="Open media viewer"
+      onclick={(e) => {
+        e.currentTarget.parentElement?.querySelector('video')?.pause()
+        onOpenLightbox()
+      }}>
+      <Icon name="expand" size={16} />
+    </button>
     {#if status === 'ready'}
       <video
         class="video-player"
@@ -418,6 +427,12 @@
     justify-content: center;
     opacity: 0;
     transition: opacity 120ms ease, background-color 120ms ease;
+  }
+
+  .viewer-btn {
+    left: 8px;
+    right: auto;
+    z-index: 1;
   }
 
   .video-box:hover .video-open-btn,

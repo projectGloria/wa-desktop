@@ -85,6 +85,20 @@ func (a *App) DownloadMedia(chatID, messageID string) error {
 	return err
 }
 
+// SaveMediaAs returns false when the user dismisses the native save dialog.
+func (a *App) SaveMediaAs(chatID, messageID string) (bool, error) {
+	mm, err := a.mediaManager()
+	if err != nil {
+		return false, err
+	}
+	ctx := a.getCtx()
+	return mm.SaveAs(ctx, chatID, messageID, func(name string) (string, error) {
+		return runtime.SaveFileDialog(ctx, runtime.SaveDialogOptions{
+			Title: "Save attachment as", DefaultFilename: name,
+		})
+	})
+}
+
 // OpenMediaFile ensures the attachment is cached locally and opens it with the OS default handler.
 func (a *App) OpenMediaFile(chatID, messageID string) error {
 	mm, err := a.mediaManager()

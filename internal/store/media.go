@@ -8,6 +8,30 @@ import (
 	"time"
 )
 
+// AdjacentMedia seeks from the current item, including when it predates the loaded chat page.
+func (s *Store) AdjacentMedia(ctx context.Context, chatID, messageID string, newer bool) (*Message, error) {
+	op, order := "<", "DESC"
+	if newer {
+		op, order = ">", "ASC"
+	}
+	var id string
+	err := s.db.QueryRowContext(ctx, `
+SELECT m.id FROM messages m
+JOIN media md ON md.chat_id=m.chat_id AND md.message_id=m.id
+WHERE m.chat_id=? AND m.deleted=0 AND m.msg_type IN ('image','video')
+ AND (m.expires_at=0 OR m.expires_at>?)
+ AND (m.timestamp,m.rowid) `+op+` (SELECT timestamp,rowid FROM messages WHERE chat_id=? AND id=?)
+ORDER BY m.timestamp `+order+`,m.rowid `+order+` LIMIT 1`,
+		chatID, time.Now().Unix(), chatID, messageID).Scan(&id)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.GetMessage(ctx, chatID, id)
+}
+
 // MediaWithType bundles a MediaRecord with its parent message type (image, video, audio, document, sticker).
 type MediaWithType struct {
 	Record  MediaRecord

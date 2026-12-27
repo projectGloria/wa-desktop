@@ -4,6 +4,7 @@ import {
   ClearMediaCache,
   DeleteMessage,
   DownloadMedia,
+  SaveMediaAs,
   FetchLinkPreview,
   ForwardMessage,
   GetCachedLinkPreview,
@@ -12,6 +13,8 @@ import {
   GetChats,
   ArchivedCount,
   GetMessage,
+  AdjacentMedia,
+  EditMessage,
   GetConnectionStatus,
   GetContact,
   GetContactInfo,
@@ -195,6 +198,14 @@ export function getCacheStats(): Promise<CacheStats> {
 }
 
 export const archivedCount = ArchivedCount
+export function adjacentMedia(chatId: string, id: string, newer: boolean): Promise<store.Message | null> {
+  return AdjacentMedia(chatId, id, newer)
+}
+
+export function editMessage(chatId: string, id: string, text: string, owner: string): Promise<void> {
+  return EditMessage(chatId, id, text, owner)
+}
+
 export function getMessage(chatId: string, id: string): Promise<store.Message | null> {
   return GetMessage(chatId, id)
 }
@@ -240,6 +251,10 @@ export function sendTyping(chatId: string, typing: boolean): Promise<void> {
 
 export function markChatRead(chatId: string): Promise<void> {
   return MarkChatRead(chatId)
+}
+
+export function saveMediaAs(chatId: string, messageId: string): Promise<boolean> {
+  return SaveMediaAs(chatId, messageId)
 }
 
 export function downloadMedia(chatId: string, messageId: string): Promise<void> {

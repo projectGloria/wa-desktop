@@ -19,6 +19,8 @@
   import ForwardModal from './ForwardModal.svelte'
   import GroupInfoDrawer from './GroupInfoDrawer.svelte'
   import MessageBubble from './MessageBubble.svelte'
+  import EditMessageDialog from './EditMessageDialog.svelte'
+  import MediaViewer from './MediaViewer.svelte'
   import AttachmentProgress from './AttachmentProgress.svelte'
   import MessageComposer from './MessageComposer.svelte'
   import MessageInfoDrawer from './MessageInfoDrawer.svelte'
@@ -61,6 +63,8 @@
   let contactInfoOpen = $state(false)
   let messageInfoTarget = $state<store.Message | null>(null)
   let forwardTarget = $state<store.Message | null>(null)
+  let editTarget = $state<store.Message | null>(null)
+  let viewerTarget = $state<store.Message | null>(null)
   let headerMenuOpen = $state(false)
   let customizeChat = $state<store.Chat | null>(null)
 
@@ -70,6 +74,8 @@
       groupInfoOpen = false
       contactInfoOpen = false
       messageInfoTarget = null
+      editTarget = null
+      viewerTarget = null
     })
   })
 
@@ -805,7 +811,8 @@
                     contactInfoOpen = false
                     messageInfoTarget = m
                   }}
-                  onOpenLightbox={(url, caption) => (lightbox = { url, caption })}
+                  onEdit={() => (editTarget = row.message)}
+                  onOpenLightbox={() => (viewerTarget = row.message)}
                   onMediaLoaded={() => remeasureRow(row.key)}
                 />
               {/if}
@@ -896,6 +903,7 @@
     onOpenSearch={onOpenSearch}
     onOpenCustomize={() => (customizeChat = activeChat)}
     onPreviewLightbox={(url, caption) => (lightbox = { url, caption })}
+    onViewMedia={(item) => (viewerTarget = item)}
   />
 {:else if messageInfoTarget}
   <MessageInfoDrawer
@@ -905,6 +913,12 @@
 {/if}
 </div>
 
+{#if editTarget}
+  <EditMessageDialog message={editTarget} onClose={() => (editTarget = null)} />
+{/if}
+{#if viewerTarget}
+  <MediaViewer initial={viewerTarget} onClose={() => (viewerTarget = null)} />
+{/if}
 <ForwardModal message={forwardTarget} onClose={() => (forwardTarget = null)} />
 <CustomizeChatModal chat={customizeChat} onClose={() => (customizeChat = null)} />
 

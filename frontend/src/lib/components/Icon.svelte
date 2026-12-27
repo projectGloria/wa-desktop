@@ -1,5 +1,11 @@
 <script lang="ts" module>
   const PATHS = {
+    expand: 'M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5',
+    shrink: 'M4 9h5V4M15 4v5h5M20 15h-5v5M9 20v-5H4',
+    close: 'M5 5l14 14M19 5 5 19',
+    previous: 'M15 5l-7 7 7 7',
+    next: 'M9 5l7 7-7 7',
+    download: 'M12 3v12M7 10l5 5 5-5M4 15v5h16v-5',
     search: 'M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM15.5 15.5 20 20',
     paperclip: 'M20 11.5 12 19.4a5 5 0 0 1-7-7l8.3-8.3a3.3 3.3 0 0 1 4.7 4.7l-8.3 8.2a1.6 1.6 0 0 1-2.3-2.3l7.5-7.4',
     muted: 'M17.5 9a5.5 5.5 0 0 0-9.4-3.9M6.5 9v3.5L5 16h11M10 19.5h4M4 4l16 16',

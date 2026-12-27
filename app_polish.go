@@ -92,6 +92,14 @@ func (a *App) SendReaction(chatID, messageID, senderJID, emoji string) error {
 	return mgr.SendReaction(a.ctx, chatID, messageID, senderJID, emoji)
 }
 
+func (a *App) EditMessage(chatID, messageID, text, owner string) error {
+	mgr, err := a.manager()
+	if err != nil {
+		return err
+	}
+	return mgr.EditMessage(a.getCtx(), chatID, messageID, text, owner)
+}
+
 // DeleteMessage deletes a message locally ("delete for me") or revokes it for everyone.
 func (a *App) DeleteMessage(chatID, messageID string, forEveryone bool) error {
 	mgr, err := a.manager()
@@ -442,6 +450,14 @@ func (a *App) GetContactInfo(chatID string) (*wa.ContactInfo, error) {
 		return nil, err
 	}
 	return mgr.GetContactInfo(a.getCtx(), chatID)
+}
+
+func (a *App) AdjacentMedia(chatID, messageID string, newer bool) (*store.Message, error) {
+	st, err := a.store()
+	if err != nil {
+		return nil, err
+	}
+	return st.AdjacentMedia(a.getCtx(), chatID, messageID, newer)
 }
 
 // ListChatMedia returns cached media, docs, or link messages for a chat's Info drawer.

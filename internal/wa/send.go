@@ -18,6 +18,61 @@ import (
 	"wa-desktop/internal/store"
 )
 
+func validateEdit(msg *store.Message, text string, now time.Time) error {
+	if msg == nil || !msg.FromMe || msg.Deleted || msg.Type != "text" || msg.Status == "pending" || msg.Status == "failed" {
+		return errors.New("only your own sent text messages can be edited")
+	}
+	if now.Sub(time.Unix(msg.Timestamp, 0)) >= whatsmeow.EditWindow {
+		return errors.New("the time limit for editing this message has passed")
+	}
+	if text == "" || text == msg.Body {
+		return errors.New("enter new message text")
+	}
+	return nil
+}
+
+func (m *Manager) EditMessage(ctx context.Context, chatID, messageID, text, owner string) error {
+	m.mu.Lock()
+	cli := m.client
+	m.mu.Unlock()
+	if cli == nil || !cli.IsConnected() || cli.Store == nil || cli.Store.ID == nil || m.cache == nil {
+		return errors.New("not connected to WhatsApp")
+	}
+	if owner == "" || canonicalJID(*cli.Store.ID) != owner {
+		return errors.New("account changed")
+	}
+	ctx, done, err := m.beginWork(ctx, cli)
+	if err != nil {
+		return err
+	}
+	defer done()
+	jid, err := types.ParseJID(chatID)
+	if err != nil {
+		return err
+	}
+	msg, err := m.cache.GetMessage(ctx, chatID, messageID)
+	if err != nil {
+		return err
+	}
+	text = strings.TrimSpace(text)
+	if err := validateEdit(msg, text, time.Now()); err != nil {
+		return err
+	}
+	info := m.applyMentions(ctx, cli, jid, text, nil)
+	content := m.buildOutgoingTextMessage(ctx, text, info, false)
+	if _, err := cli.SendMessage(ctx, jid, cli.BuildEdit(jid, messageID, content)); err != nil {
+		return fmt.Errorf("edit message: %w", err)
+	}
+	msg.Body, msg.Edited = text, true
+	if err := m.cache.UpsertMessage(ctx, *msg, nil, jid.Server == types.GroupServer, truncatePreview(text)); err != nil {
+		return fmt.Errorf("edit sent, but local history could not be updated: %w", err)
+	}
+	if m.cb.OnMessage != nil {
+		m.cb.OnMessage(MessageEvent{ChatID: chatID, MessageID: messageID})
+	}
+	return nil
+}
+
 // TypingEvent is emitted when another participant starts or stops typing in a chat.
 type TypingEvent struct {
 	ChatID     string `json:"chatId"`

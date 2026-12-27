@@ -6,6 +6,38 @@ import (
 	"testing"
 )
 
+func TestAdjacentMedia(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, msg := range []Message{
+		{ChatID: "chat", ID: "z", Timestamp: 11, Type: "image"},
+		{ChatID: "other", ID: "other", Timestamp: 11, Type: "image"},
+		{ChatID: "chat", ID: "gone", Timestamp: 11, Type: "image", Deleted: true},
+		{ChatID: "chat", ID: "expired", Timestamp: 11, Type: "image", ExpiresAt: 12},
+		{ChatID: "chat", ID: "voice", Timestamp: 11, Type: "audio"},
+		{ChatID: "chat", ID: "a", Timestamp: 11, Type: "video"},
+		{ChatID: "chat", ID: "old", Timestamp: 10, Type: "image"},
+	} {
+		md := &MediaRecord{ChatID: msg.ChatID, MessageID: msg.ID, Status: "pending"}
+		if err := st.UpsertMessage(ctx, msg, md, false, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		from, want string
+		newer      bool
+	}{{"z", "a", true}, {"a", "z", false}, {"z", "old", false}, {"old", "", false}, {"a", "", true}} {
+		got, err := st.AdjacentMedia(ctx, "chat", tc.from, tc.newer)
+		if err != nil || (got == nil) != (tc.want == "") || (got != nil && got.ID != tc.want) {
+			t.Errorf("adjacent %+v: got %+v, err %v", tc, got, err)
+		}
+	}
+}
+
 func TestPolishFTSReactionsDeleteAndChatActions(t *testing.T) {
 	ctx := context.Background()
 	st, err := Open(ctx, filepath.Join(t.TempDir(), "cache.db"))

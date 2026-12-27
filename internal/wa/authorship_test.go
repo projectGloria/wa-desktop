@@ -75,6 +75,31 @@ func wireRevoke(target string) *waE2E.Message {
 	}}
 }
 
+func TestValidateEdit(t *testing.T) {
+	now := time.Unix(10000, 0)
+	msg := store.Message{FromMe: true, Type: "text", Body: "before", Timestamp: now.Unix(), Status: "read"}
+	if err := validateEdit(&msg, "after", now); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*store.Message){
+		"incoming": func(m *store.Message) { m.FromMe = false },
+		"deleted":  func(m *store.Message) { m.Deleted = true },
+		"pending":  func(m *store.Message) { m.Status = "pending" },
+		"failed":   func(m *store.Message) { m.Status = "failed" },
+		"media":    func(m *store.Message) { m.Type = "image" },
+		"expired":  func(m *store.Message) { m.Timestamp = now.Add(-whatsmeow.EditWindow).Unix() },
+	} {
+		target := msg
+		change(&target)
+		if validateEdit(&target, "after", now) == nil {
+			t.Errorf("accepted %s edit", name)
+		}
+	}
+	if validateEdit(nil, "after", now) == nil || validateEdit(&msg, "", now) == nil || validateEdit(&msg, msg.Body, now) == nil {
+		t.Fatal("accepted missing target, blank or unchanged edit")
+	}
+}
+
 func TestIncomingEdits(t *testing.T) {
 	m := newTestManager(t)
 	seedMessage(t, m, group, "alice1", alice, false)
