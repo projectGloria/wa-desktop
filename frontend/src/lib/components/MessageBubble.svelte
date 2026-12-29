@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { store } from '../../../wailsjs/go/models'
-  import { copyText, mediaFileUrl, mediaThumbUrl, openExternalURL, saveMediaAs } from '../api/wa'
+  import { copyText, mediaFileUrl, mediaThumbUrl, openExternalURL, saveMediaAs, saveMessageSticker } from '../api/wa'
   import { chatsStore } from '../stores/chats.svelte'
   import { replyAuthorFallback, formatJidLabel, formatTime, senderColor } from '../utils/format'
   import { countOnlyEmoji } from '../utils/emoji'
@@ -203,6 +203,7 @@
   )
 
   let saving = $state(false)
+  let savingSticker = $state(false)
   async function saveAttachment(): Promise<void> {
     saving = true
     try {
@@ -214,11 +215,28 @@
     }
   }
 
+  async function saveToStickers(): Promise<void> {
+    savingSticker = true
+    try {
+      await saveMessageSticker(message.chatId, message.id)
+      chatsStore.showToast('Sticker saved to Yours')
+    } catch (err) {
+      chatsStore.showToast(`Could not save sticker: ${err instanceof Error ? err.message : String(err)}`, true)
+    } finally {
+      savingSticker = false
+    }
+  }
+
   let editable = $state(false)
   $effect(() => {
     // Match whatsmeow.EditWindow. The backend checks eligibility again on save.
     const remaining = message.timestamp * 1000 + 20 * 60_000 - Date.now()
-    const eligible = message.fromMe && !message.deleted && message.type === 'text' &&
+    const editableType =
+      message.type === 'text' ||
+      message.type === 'video' ||
+      message.type === 'image' ||
+      message.type === 'document'
+    const eligible = message.fromMe && !message.deleted && editableType &&
       message.status !== 'failed' && message.status !== 'pending' && remaining > 0
     editable = eligible
     if (eligible) {
@@ -304,6 +322,18 @@
 {/snippet}
 
 {#snippet saveButton()}
+  {#if isSticker}
+    <button
+      type="button"
+      class="action-btn"
+      title={savingSticker ? 'Saving sticker…' : 'Save to your stickers'}
+      aria-label={savingSticker ? 'Saving sticker' : 'Save to your stickers'}
+      disabled={savingSticker}
+      onclick={saveToStickers}
+    >
+      {#if savingSticker}…{:else}★{/if}
+    </button>
+  {/if}
   {#if isMedia}
     <button
       type="button"
@@ -368,7 +398,13 @@
   {#if message.fromMe && !message.deleted}
     <div class="actions" class:vertical style:--actions-length="{actionsLength}px">
       {#if editable}
-        <button type="button" class="action-btn" title="Edit message" aria-label="Edit message" onclick={onEdit}>
+        <button
+          type="button"
+          class="action-btn"
+          title={message.type === 'text' ? 'Edit message' : 'Edit caption'}
+          aria-label={message.type === 'text' ? 'Edit message' : 'Edit caption'}
+          onclick={onEdit}
+        >
           <Icon name="edit" size={16} />
         </button>
       {/if}

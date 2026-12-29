@@ -81,12 +81,23 @@ func TestValidateEdit(t *testing.T) {
 	if err := validateEdit(&msg, "after", now); err != nil {
 		t.Fatal(err)
 	}
+	for _, mediaType := range []string{"image", "video", "document"} {
+		mediaMsg := msg
+		mediaMsg.Type = mediaType
+		if err := validateEdit(&mediaMsg, "after", now); err != nil {
+			t.Errorf("rejected %s caption edit: %v", mediaType, err)
+		}
+		if err := validateEdit(&mediaMsg, "", now); err != nil {
+			t.Errorf("rejected clearing %s caption: %v", mediaType, err)
+		}
+	}
 	for name, change := range map[string]func(*store.Message){
 		"incoming": func(m *store.Message) { m.FromMe = false },
 		"deleted":  func(m *store.Message) { m.Deleted = true },
 		"pending":  func(m *store.Message) { m.Status = "pending" },
 		"failed":   func(m *store.Message) { m.Status = "failed" },
-		"media":    func(m *store.Message) { m.Type = "image" },
+		"sticker":  func(m *store.Message) { m.Type = "sticker" },
+		"audio":    func(m *store.Message) { m.Type = "audio" },
 		"expired":  func(m *store.Message) { m.Timestamp = now.Add(-whatsmeow.EditWindow).Unix() },
 	} {
 		target := msg

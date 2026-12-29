@@ -67,6 +67,8 @@ export function ListFavoriteStickers():Promise<Array<string>>;
 
 export function ListOwnStickers():Promise<Array<string>>;
 
+export function ListRecentStickers():Promise<Array<string>>;
+
 export function Logout():Promise<void>;
 
 export function MarkChatRead(arg1:string):Promise<void>;
@@ -93,6 +95,8 @@ export function RequestNewQR():Promise<void>;
 
 export function SaveMediaAs(arg1:string,arg2:string):Promise<boolean>;
 
+export function SaveMessageSticker(arg1:string,arg2:string):Promise<string>;
+
 export function SaveOwnSticker(arg1:string):Promise<string>;
 
 export function SaveWindowGeometry():Promise<void>;
@@ -111,6 +115,8 @@ export function SendOwnSticker(arg1:string,arg2:string,arg3:string):Promise<void
 
 export function SendReaction(arg1:string,arg2:string,arg3:string,arg4:string):Promise<void>;
 
+export function SendRecentSticker(arg1:string,arg2:string,arg3:string):Promise<void>;
+
 export function SendTyping(arg1:string,arg2:boolean):Promise<void>;
 
 export function SetActiveChat(arg1:string):Promise<void>;
@@ -128,6 +134,8 @@ export function SetCustomName(arg1:string,arg2:string):Promise<void>;
 export function SetWindowFocus(arg1:boolean):Promise<void>;
 
 export function ShowWindow():Promise<void>;
+
+export function SyncFavoriteStickers():Promise<Array<string>>;
 
 export function ToggleWindow():Promise<void>;
 

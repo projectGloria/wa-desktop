@@ -12,7 +12,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 9
+const currentSchemaVersion = 10
 
 // Store owns the local SQLite message cache database.
 type Store struct {
@@ -107,6 +107,11 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("apply schema v9: %w", err)
 		}
 	}
+	if version < 10 {
+		if _, err := tx.ExecContext(ctx, schemaV10); err != nil {
+			return fmt.Errorf("apply schema v10: %w", err)
+		}
+	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d;", currentSchemaVersion)); err != nil {
 		return fmt.Errorf("set schema version: %w", err)
 	}
@@ -128,7 +133,7 @@ func (s *Store) Clear(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	for _, tbl := range []string{"chat_timers", "removed_messages", "own_stickers", "favorite_stickers", "reactions", "message_receipts", "link_previews", "media", "messages", "chats", "contacts", "local_overrides"} {
+	for _, tbl := range []string{"chat_timers", "removed_messages", "recent_stickers", "own_stickers", "favorite_stickers", "reactions", "message_receipts", "link_previews", "media", "messages", "chats", "contacts", "local_overrides"} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
 			return fmt.Errorf("clear %s: %w", tbl, err)
 		}
@@ -330,6 +335,86 @@ func (s *Store) FavoriteStickerIDs(ctx context.Context) ([]string, error) {
 	return s.stickerIDs(ctx, "SELECT id FROM favorite_stickers ORDER BY rowid DESC")
 }
 
+// SetRecentSticker inserts, updates, or (when data == nil) removes a synced recent sticker.
+func (s *Store) SetRecentSticker(ctx context.Context, id string, data []byte, lastSentTS int64) error {
+	if data == nil {
+		_, err := s.db.ExecContext(ctx, "DELETE FROM recent_stickers WHERE id=?", id)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO recent_stickers (id, payload, last_sent_ts) VALUES (?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	payload = excluded.payload,
+	last_sent_ts = MAX(recent_stickers.last_sent_ts, excluded.last_sent_ts);
+`, id, data, lastSentTS)
+	return err
+}
+
+func (s *Store) RecentSticker(ctx context.Context, id string) ([]byte, error) {
+	var data []byte
+	err := s.db.QueryRowContext(ctx, "SELECT payload FROM recent_stickers WHERE id=?", id).Scan(&data)
+	return data, err
+}
+
+func (s *Store) UpdateRecentPayload(ctx context.Context, id string, payload []byte) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE recent_stickers SET payload=? WHERE id=?", payload, id)
+	return err
+}
+
+// RecentStickerIDs returns synced recent sticker IDs ordered most recently sent first.
+func (s *Store) RecentStickerIDs(ctx context.Context) ([]string, error) {
+	return s.stickerIDs(ctx, "SELECT id FROM recent_stickers ORDER BY last_sent_ts DESC, rowid DESC")
+}
+
+// RecentChatStickerRef identifies a sticker message from local chat history.
+type RecentChatStickerRef struct {
+	ChatID     string
+	MessageID  string
+	FileSHA256 []byte
+}
+
+// RecentChatStickers returns the most recent distinct stickers seen in local chat messages.
+func (s *Store) RecentChatStickers(ctx context.Context, limit int) ([]RecentChatStickerRef, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 40
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT m.chat_id, m.id, md.file_sha256
+FROM messages m
+JOIN media md ON md.chat_id = m.chat_id AND md.message_id = m.id
+WHERE m.msg_type = 'sticker' AND m.deleted = 0
+  AND (m.expires_at = 0 OR m.expires_at > CAST(strftime('%s', 'now') AS INTEGER))
+ORDER BY m.timestamp DESC, m.rowid DESC
+LIMIT ?;
+`, limit*3)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	seen := make(map[string]bool, limit)
+	out := make([]RecentChatStickerRef, 0, limit)
+	for rows.Next() {
+		var r RecentChatStickerRef
+		if err := rows.Scan(&r.ChatID, &r.MessageID, &r.FileSHA256); err != nil {
+			return nil, err
+		}
+		key := hex.EncodeToString(r.FileSHA256)
+		if key == "" {
+			key = r.ChatID + ":" + r.MessageID
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, r)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, rows.Err()
+}
+
 // SaveOwnSticker keeps a sticker made in the app and returns its ID. Saving the same image twice keeps one copy.
 func (s *Store) SaveOwnSticker(ctx context.Context, data []byte) (string, error) {
 	sum := sha256.Sum256(data)
@@ -413,4 +498,12 @@ CREATE TRIGGER prevent_quote_replay AFTER INSERT ON messages WHEN new.reply_to_i
  (new.deleted=1 OR EXISTS(SELECT 1 FROM removed_messages WHERE chat_id=new.chat_id AND id=new.reply_to_id)
  OR EXISTS(SELECT 1 FROM messages WHERE chat_id=new.chat_id AND id=new.reply_to_id AND deleted=1))
  BEGIN UPDATE messages SET reply_to_id='',reply_to_sender='',reply_to_preview='' WHERE rowid=new.rowid; END;
+`
+
+const schemaV10 = `
+CREATE TABLE IF NOT EXISTS recent_stickers (
+	id           TEXT PRIMARY KEY,
+	payload      BLOB NOT NULL,
+	last_sent_ts INTEGER NOT NULL DEFAULT 0
+);
 `

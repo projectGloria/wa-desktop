@@ -296,12 +296,48 @@ func (m *Manager) sendMedia(ctx context.Context, chatID, filePath, origName, cap
 	ctxInfo = m.applyMentions(ctx, cli, toJID, caption, ctxInfo)
 	waMsg, preview := buildOutgoingMediaMessage(msgType, mimeType, origName, caption, upResp, ctxInfo)
 
+	var videoMeta VideoMeta
+	if msgType == "video" {
+		if prepared != nil {
+			videoMeta = prepared.Video
+		}
+		if videoMeta.Width == 0 || videoMeta.Height == 0 || videoMeta.Duration == 0 {
+			probed := probeVideoMetadata(ctx, filePath)
+			if videoMeta.Width == 0 {
+				videoMeta.Width = probed.Width
+			}
+			if videoMeta.Height == 0 {
+				videoMeta.Height = probed.Height
+			}
+			if videoMeta.Duration == 0 {
+				videoMeta.Duration = probed.Duration
+			}
+		}
+		if videoMeta.Width > 0 {
+			waMsg.VideoMessage.Width = proto.Uint32(videoMeta.Width)
+		}
+		if videoMeta.Height > 0 {
+			waMsg.VideoMessage.Height = proto.Uint32(videoMeta.Height)
+		}
+		if videoMeta.Duration > 0 {
+			waMsg.VideoMessage.Seconds = proto.Uint32(videoMeta.Duration)
+			duration = videoMeta.Duration
+		}
+		if videoMeta.GifPlayback {
+			waMsg.VideoMessage.GifPlayback = proto.Bool(true)
+			preview = mediaPreview("[GIF]", caption)
+		}
+		if len(videoMeta.Thumbnail) > 0 {
+			waMsg.VideoMessage.JPEGThumbnail = videoMeta.Thumbnail
+		}
+	}
+
 	if kind == "voice" {
 		waMsg.AudioMessage.PTT = proto.Bool(true)
 		waMsg.AudioMessage.Seconds = proto.Uint32(duration)
 		preview = "[Voice message]"
 	}
-	animated := kind == "sticker" && len(data) >= 21 && string(data[12:16]) == "VP8X" && data[20]&2 != 0
+	animated := (kind == "sticker" && len(data) >= 21 && string(data[12:16]) == "VP8X" && data[20]&2 != 0) || videoMeta.GifPlayback
 	if kind == "sticker" {
 		waMsg.StickerMessage.IsAnimated = proto.Bool(animated)
 	}
@@ -318,6 +354,13 @@ func (m *Manager) sendMedia(ctx context.Context, chatID, filePath, origName, cap
 		}
 	}
 
+	thumbPath := ""
+	if len(videoMeta.Thumbnail) > 0 && m.cb.SaveThumbnail != nil {
+		if tp, tErr := m.cb.SaveThumbnail(canonChat, msgID, videoMeta.Thumbnail); tErr == nil {
+			thumbPath = tp
+		}
+	}
+
 	mediaStatus := "pending"
 	if cachedPath != "" {
 		mediaStatus = "ready"
@@ -326,6 +369,7 @@ func (m *Manager) sendMedia(ctx context.Context, chatID, filePath, origName, cap
 		MessageID:     msgID,
 		ChatID:        canonChat,
 		Path:          cachedPath,
+		ThumbPath:     thumbPath,
 		Mime:          mimeType,
 		Size:          fileSize,
 		Status:        mediaStatus,
@@ -337,15 +381,22 @@ func (m *Manager) sendMedia(ctx context.Context, chatID, filePath, origName, cap
 		FileName:      origName,
 		LastAccessed:  now,
 		IsAnimated:    animated,
-		IsPTT:         kind == "voice", Duration: int(duration),
+		IsPTT:         kind == "voice",
+		Duration:      int(duration),
+		Width:         int(videoMeta.Width),
+		Height:        int(videoMeta.Height),
 	}
 	localMsg.Media = &store.MessageMedia{
 		IsAnimated: animated,
-		IsPTT:      kind == "voice", Duration: int(duration),
-		Mime:     mimeType,
-		Size:     fileSize,
-		Status:   mediaStatus,
-		FileName: origName,
+		IsPTT:      kind == "voice",
+		Duration:   int(duration),
+		Width:      int(videoMeta.Width),
+		Height:     int(videoMeta.Height),
+		HasThumb:   thumbPath != "",
+		Mime:       mimeType,
+		Size:       fileSize,
+		Status:     mediaStatus,
+		FileName:   origName,
 	}
 
 	if m.cache != nil {

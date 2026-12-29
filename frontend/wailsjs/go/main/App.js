@@ -126,6 +126,10 @@ export function ListOwnStickers() {
   return window['go']['main']['App']['ListOwnStickers']();
 }
 
+export function ListRecentStickers() {
+  return window['go']['main']['App']['ListRecentStickers']();
+}
+
 export function Logout() {
   return window['go']['main']['App']['Logout']();
 }
@@ -178,6 +182,10 @@ export function SaveMediaAs(arg1, arg2) {
   return window['go']['main']['App']['SaveMediaAs'](arg1, arg2);
 }
 
+export function SaveMessageSticker(arg1, arg2) {
+  return window['go']['main']['App']['SaveMessageSticker'](arg1, arg2);
+}
+
 export function SaveOwnSticker(arg1) {
   return window['go']['main']['App']['SaveOwnSticker'](arg1);
 }
@@ -214,6 +222,10 @@ export function SendReaction(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['SendReaction'](arg1, arg2, arg3, arg4);
 }
 
+export function SendRecentSticker(arg1, arg2, arg3) {
+  return window['go']['main']['App']['SendRecentSticker'](arg1, arg2, arg3);
+}
+
 export function SendTyping(arg1, arg2) {
   return window['go']['main']['App']['SendTyping'](arg1, arg2);
 }
@@ -248,6 +260,10 @@ export function SetWindowFocus(arg1) {
 
 export function ShowWindow() {
   return window['go']['main']['App']['ShowWindow']();
+}
+
+export function SyncFavoriteStickers() {
+  return window['go']['main']['App']['SyncFavoriteStickers']();
 }
 
 export function ToggleWindow() {

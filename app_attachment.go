@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 
 	"io"
@@ -40,7 +41,15 @@ func (a *App) handleAttachment(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(204)
 	case http.MethodPut:
-		var input struct{ Caption, Reply string }
+		var input struct {
+			Caption     string
+			Reply       string
+			Width       uint32
+			Height      uint32
+			Duration    uint32
+			GifPlayback bool
+			Thumbnail   string
+		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&input); err != nil {
 			http.Error(w, "invalid confirmation", 400)
 			return
@@ -72,7 +81,19 @@ func (a *App) handleAttachment(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 503)
 			return
 		}
-		msg, err := mgr.SendPreparedMedia(a.getCtx(), d.chat, d.path, d.name, input.Caption, input.Reply, d.upload)
+		upload := d.upload
+		upload.Video = wa.VideoMeta{
+			Width:       input.Width,
+			Height:      input.Height,
+			Duration:    input.Duration,
+			GifPlayback: input.GifPlayback,
+		}
+		if input.Thumbnail != "" {
+			if rawThumb, err := base64.StdEncoding.DecodeString(input.Thumbnail); err == nil && len(rawThumb) <= 256*1024 {
+				upload.Video.Thumbnail = rawThumb
+			}
+		}
+		msg, err := mgr.SendPreparedMedia(a.getCtx(), d.chat, d.path, d.name, input.Caption, input.Reply, upload)
 		if err != nil {
 			http.Error(w, err.Error(), 502)
 			return

@@ -33,11 +33,15 @@ import {
   OpenMediaFile,
   PickAndSendFile,
   PickAttachmentPath,
+  SaveMessageSticker,
   SaveOwnSticker,
   ListOwnStickers,
+  ListRecentStickers,
   DeleteOwnSticker,
   SendOwnSticker,
+  SendRecentSticker,
   ListFavoriteStickers,
+  SyncFavoriteStickers,
   SendFavoriteSticker,
   PickAndSetGroupPhoto,
   PickCustomAvatar,
@@ -266,7 +270,11 @@ export function openMediaFile(chatId: string, messageId: string): Promise<void> 
 }
 
 export const listFavoriteStickers = ListFavoriteStickers
+export const syncFavoriteStickers = SyncFavoriteStickers
 export const sendFavoriteSticker = SendFavoriteSticker
+export const listRecentStickers = ListRecentStickers
+export const sendRecentSticker = SendRecentSticker
+export const saveMessageSticker = SaveMessageSticker
 export const saveOwnSticker = SaveOwnSticker
 export const listOwnStickers = ListOwnStickers
 export const deleteOwnSticker = DeleteOwnSticker
@@ -577,12 +585,73 @@ export async function prepareAttachment(id: string, chat: string, file: File, si
   return await res.json() as string
 }
 
-export async function confirmAttachment(id: string, caption: string, reply: string) {
+export interface OutgoingVideoMeta {
+  width?: number
+  height?: number
+  duration?: number
+  gifPlayback?: boolean
+  thumbnail?: string
+}
+
+export async function confirmAttachment(
+  id: string,
+  caption: string,
+  reply: string,
+  video?: OutgoingVideoMeta,
+) {
   const res = await fetch(`/media/attachments/${id}`, {
-    method: 'PUT', body: JSON.stringify({ caption, reply }),
+    method: 'PUT',
+    body: JSON.stringify({
+      caption,
+      reply,
+      width: video?.width ?? 0,
+      height: video?.height ?? 0,
+      duration: video?.duration ?? 0,
+      gifPlayback: video?.gifPlayback ?? false,
+      thumbnail: video?.thumbnail ?? '',
+    }),
   })
   if (!res.ok) throw new Error((await res.text()).trim() || 'Sending failed')
   return await res.json() as store.Message
+}
+
+export interface VideoEditOptions {
+  start: number
+  end: number
+  rotate: 0 | 90 | 180 | 270
+  crop: 'original' | '9:16' | '4:5' | '1:1' | '16:9'
+  mute: boolean
+}
+
+/**
+ * Calls the backend ffmpeg video editor. Returns null if the backend does not have ffmpeg (501),
+ * allowing the caller to use a browser-based fallback.
+ */
+export async function editVideoOnBackend(
+  file: File,
+  opts: VideoEditOptions,
+  signal?: AbortSignal,
+): Promise<File | null> {
+  const q = new URLSearchParams({
+    start: String(opts.start),
+    end: String(opts.end),
+    rotate: String(opts.rotate),
+    crop: opts.crop,
+    mute: opts.mute ? '1' : '0',
+  })
+  const body = await file.arrayBuffer()
+  const res = await fetch(`/media/video-edit?${q.toString()}`, {
+    method: 'POST',
+    body,
+    signal,
+  })
+  if (res.status === 501) return null
+  if (!res.ok) {
+    throw new Error((await res.text()).trim() || 'Video editing failed')
+  }
+  const blob = await res.blob()
+  const base = file.name.replace(/\.[^.]+$/, '') || 'video'
+  return new File([blob], `${base}-edited.mp4`, { type: 'video/mp4' })
 }
 
 export function cancelAttachment(id: string) {

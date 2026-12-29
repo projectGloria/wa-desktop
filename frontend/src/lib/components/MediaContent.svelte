@@ -44,9 +44,12 @@
     void chatsStore.downloadMedia(message.chatId, message.id)
   }
 
+  let loadedVideoDims = $state<{ width: number; height: number } | null>(null)
+
   $effect(() => {
     void message.id
     localFailed = false
+    loadedVideoDims = null
   })
 
   function triggerOpen(): void {
@@ -54,8 +57,8 @@
   }
 
   let mediaDimensions = $derived.by(() => {
-    const w = media?.width ?? 0
-    const h = media?.height ?? 0
+    const w = (media?.width ?? 0) > 0 ? (media?.width ?? 0) : (loadedVideoDims?.width ?? 0)
+    const h = (media?.height ?? 0) > 0 ? (media?.height ?? 0) : (loadedVideoDims?.height ?? 0)
     if (w <= 0 || h <= 0) return null
     const scale = Math.min(1, 300 / w, 320 / h)
     return { width: Math.round(w * scale), height: Math.round(h * scale) }
@@ -183,7 +186,13 @@
         style:aspect-ratio={mediaDimensions ? `${mediaDimensions.width} / ${mediaDimensions.height}` : undefined}
         controls
         preload="metadata"
-        onloadedmetadata={() => onMediaLoaded?.()}
+        onloadedmetadata={(e) => {
+          const el = e.currentTarget
+          if (el.videoWidth > 0 && el.videoHeight > 0) {
+            loadedVideoDims = { width: el.videoWidth, height: el.videoHeight }
+          }
+          onMediaLoaded?.()
+        }}
         onerror={() => {
           localFailed = true
           onMediaLoaded?.()
@@ -406,7 +415,7 @@
     display: block;
     max-width: 300px;
     max-height: 320px;
-    width: 100%;
+    width: auto;
     height: auto;
     border-radius: 6px;
     background-color: #000;

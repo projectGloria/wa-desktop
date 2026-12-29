@@ -2,13 +2,17 @@
   import { saveOwnSticker } from '../api/wa'
   import { dialogFocus } from '../utils/dialog'
   import {
+    MAX_VIDEO_STICKER_SECONDS,
     STICKER_SIZE,
     drawSticker,
+    encodeAnimatedSticker,
     encodeSticker,
     fitImage,
     hitsText,
     loadStickerImage,
+    loadStickerVideo,
     measureContent,
+    sourceDimensions,
     toBase64,
     toImagePoint,
     type Point,
@@ -42,6 +46,7 @@
 
   let design = $state<StickerDesign>({
     image: null,
+    video: null,
     content: null,
     shape: 'whole',
     cut: [],
@@ -57,15 +62,18 @@
   let canvas = $state<HTMLCanvasElement>()
   let picker: HTMLInputElement
   let busy = $state(false)
+  let encodeProgress = $state(0)
+  let playing = $state(true)
   let error = $state('')
   let dragOver = $state(false)
   let drag: { kind: 'image' | 'text' | 'cut'; last: Point } | null = null
 
-  let cutting = $derived(design.image !== null && design.shape === 'cut' && design.cut.length < 3)
-  let ready = $derived(!busy && !cutting && (design.image !== null || design.text.value.trim() !== ''))
+  let hasMedia = $derived(design.image !== null || design.video !== null)
+  let cutting = $derived(hasMedia && design.shape === 'cut' && design.cut.length < 3)
+  let ready = $derived(!busy && !cutting && (hasMedia || design.text.value.trim() !== ''))
   let zoom = $derived(design.scale / fitScale)
 
-  $effect(() => {
+  function renderCanvas(): void {
     const ctx = canvas?.getContext('2d')
     if (!ctx) return
     drawSticker(ctx, design)
@@ -80,9 +88,47 @@
       ctx.stroke()
     }
     ctx.restore()
+  }
+
+  $effect(() => {
+    renderCanvas()
   })
 
-  $effect(() => () => design.image?.close())
+  // Continuously repaint canvas while a video sticker is playing inside its trim window.
+  $effect(() => {
+    const vid = design.video
+    if (!vid || !playing || busy) return
+    const el = vid.element
+    if (el.currentTime < vid.start || el.currentTime >= vid.end) {
+      el.currentTime = vid.start
+    }
+    void el.play().catch(() => {})
+    let raf = 0
+    const tick = () => {
+      if (el.currentTime >= vid.end) {
+        el.currentTime = vid.start
+      }
+      renderCanvas()
+      raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
+    return () => {
+      cancelAnimationFrame(raf)
+      el.pause()
+    }
+  })
+
+  function releaseMedia(): void {
+    design.image?.close()
+    design.image = null
+    if (design.video) {
+      design.video.element.pause()
+      URL.revokeObjectURL(design.video.url)
+      design.video = null
+    }
+  }
+
+  $effect(() => () => releaseMedia())
 
   function refit(): void {
     const fit = fitImage(design)
@@ -91,20 +137,68 @@
     design.scale = fitScale = fit.scale
   }
 
+  function isVideoFile(file: File): boolean {
+    if (file.type.startsWith('video/')) return true
+    return /\.(mp4|webm|mov|m4v|mkv|ogv)$/i.test(file.name)
+  }
+
   async function useFile(file: File | null | undefined): Promise<void> {
     if (!file || busy) return
     error = ''
+    if (isVideoFile(file)) {
+      try {
+        const video = await loadStickerVideo(file)
+        releaseMedia()
+        design.video = video
+        design.content = null
+        design.cut = []
+        design.turns = 0
+        design.shape = 'fill'
+        design.outline = false
+        playing = true
+        refit()
+      } catch {
+        error = 'That video could not be opened. Try an MP4 or WebM clip.'
+      }
+      return
+    }
     try {
       const image = await loadStickerImage(file)
-      design.image?.close()
+      releaseMedia()
       design.image = image
       design.content = measureContent(image)
       design.cut = []
       design.turns = 0
       refit()
     } catch {
-      error = 'That file could not be opened as an image. Try a PNG, JPG or WebP.'
+      error = 'That file could not be opened. Try a PNG, JPG, WebP, MP4, or WebM.'
     }
+  }
+
+  function setTrimStart(val: number): void {
+    if (!design.video) return
+    const v = design.video
+    const nextStart = Math.max(0, Math.min(val, Math.max(0, v.duration - 0.2)))
+    v.start = nextStart
+    if (v.end <= nextStart + 0.2) v.end = Math.min(v.duration, nextStart + 0.5)
+    if (v.end - v.start > MAX_VIDEO_STICKER_SECONDS) v.end = Math.min(v.duration, v.start + MAX_VIDEO_STICKER_SECONDS)
+    v.element.currentTime = v.start
+    renderCanvas()
+  }
+
+  function setTrimEnd(val: number): void {
+    if (!design.video) return
+    const v = design.video
+    const nextEnd = Math.max(0.2, Math.min(val, v.duration))
+    v.end = nextEnd
+    if (v.start >= nextEnd - 0.2) v.start = Math.max(0, nextEnd - 0.5)
+    if (v.end - v.start > MAX_VIDEO_STICKER_SECONDS) v.start = Math.max(0, v.end - MAX_VIDEO_STICKER_SECONDS)
+    v.element.currentTime = v.start
+    renderCanvas()
+  }
+
+  function formatSec(sec: number): string {
+    return `${sec.toFixed(1)}s`
   }
 
   function setShape(shape: StickerShape): void {
@@ -142,7 +236,7 @@
       drag = { kind: 'cut', last: p }
     } else if (hitsText(design, p)) {
       drag = { kind: 'text', last: p }
-    } else if (design.image) {
+    } else if (hasMedia) {
       drag = { kind: 'image', last: p }
     } else {
       picker.click()
@@ -188,11 +282,11 @@
       error = 'Draw all the way around the part you want to keep.'
     } else {
       error = ''
-      const { image } = design
+      const dims = sourceDimensions(design)
       const limit = (v: number, half: number) => Math.min(half, Math.max(-half, v))
       design.cut = trace.map((p) => {
         const q = toImagePoint(design, p)
-        return image ? { x: limit(q.x, image.width / 2), y: limit(q.y, image.height / 2) } : q
+        return dims ? { x: limit(q.x, dims.width / 2), y: limit(q.y, dims.height / 2) } : q
       })
       refit()
     }
@@ -207,13 +301,13 @@
     const move = moves[e.key]
     if (move) {
       e.preventDefault()
-      if (design.image) {
+      if (hasMedia) {
         design.x += move[0]
         design.y += move[1]
       } else {
         moveText(move[0], move[1])
       }
-    } else if ((e.key === 'Enter' || e.key === ' ') && !design.image) {
+    } else if ((e.key === 'Enter' || e.key === ' ') && !hasMedia) {
       e.preventDefault()
       picker.click()
     }
@@ -222,19 +316,24 @@
   async function save(send: boolean): Promise<void> {
     if (!ready) return
     busy = true
+    encodeProgress = 0
     error = ''
     try {
-      const id = await saveOwnSticker(await toBase64(await encodeSticker(design)))
+      const blob = design.video
+        ? await encodeAnimatedSticker(design, (pct) => (encodeProgress = pct))
+        : await encodeSticker(design)
+      const id = await saveOwnSticker(await toBase64(blob))
       onSaved(id, send)
     } catch (err) {
       error = err instanceof Error ? err.message : String(err)
     } finally {
       busy = false
+      encodeProgress = 0
     }
   }
 
   function handlePaste(e: ClipboardEvent): void {
-    const file = [...(e.clipboardData?.files ?? [])].find((f) => f.type.startsWith('image/'))
+    const file = [...(e.clipboardData?.files ?? [])].find((f) => f.type.startsWith('image/') || f.type.startsWith('video/'))
     if (!file) return
     e.preventDefault()
     void useFile(file)
@@ -277,7 +376,7 @@
     </header>
 
     <input
-      hidden type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" bind:this={picker}
+      hidden type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,video/mp4,video/webm,video/quicktime,video/*" bind:this={picker}
       onchange={() => { void useFile(picker.files?.[0]); picker.value = '' }}
     />
 
@@ -290,22 +389,22 @@
           height={STICKER_SIZE}
           tabindex="0"
           role="img"
-          aria-label="Sticker preview. Drag or use the arrow keys to move the picture."
+          aria-label="Sticker preview. Drag or use the arrow keys to move the media."
           class:cutting
-          class:movable={design.image !== null && !cutting}
+          class:movable={hasMedia && !cutting}
           onpointerdown={handleDown}
           onpointermove={handleMove}
           onpointerup={handleUp}
           onpointercancel={handleUp}
           onkeydown={handleCanvasKey}
           onwheel={(e) => {
-            if (!design.image || cutting) return
+            if (!hasMedia || cutting) return
             e.preventDefault()
             setZoom(zoom * (e.deltaY < 0 ? 1.08 : 1 / 1.08))
           }}
         ></canvas>
-        {#if !design.image && !design.text.value.trim()}
-          <p class="empty"><strong>Choose a picture</strong>or drop or paste one here</p>
+        {#if !hasMedia && !design.text.value.trim()}
+          <p class="empty"><strong>Choose a picture or video</strong>or drop or paste one here</p>
         {:else if cutting && trace.length === 0}
           <p class="hint">Draw around the part you want to keep</p>
         {/if}
@@ -313,10 +412,31 @@
 
       <div class="tools">
         <button type="button" class="btn" disabled={busy} onclick={() => picker.click()}>
-          {design.image ? 'Change picture…' : 'Choose picture…'}
+          {hasMedia ? 'Change picture or video…' : 'Choose picture or video…'}
         </button>
 
-        {#if design.image}
+        {#if design.video}
+          <div class="field">
+            <div class="row">
+              <span class="label">Clip ({formatSec(design.video.end - design.video.start)} / max {MAX_VIDEO_STICKER_SECONDS}s)</span>
+              <button type="button" class="btn small" disabled={busy} onclick={() => (playing = !playing)}>
+                {playing ? 'Pause' : 'Play'}
+              </button>
+            </div>
+            <label class="trim-row">
+              <span>Start {formatSec(design.video.start)}</span>
+              <input type="range" min="0" max={Math.max(0.2, design.video.duration - 0.2)} step="0.1" disabled={busy}
+                value={design.video.start} oninput={(e) => setTrimStart(Number(e.currentTarget.value))} />
+            </label>
+            <label class="trim-row">
+              <span>End {formatSec(design.video.end)}</span>
+              <input type="range" min="0.2" max={design.video.duration} step="0.1" disabled={busy}
+                value={design.video.end} oninput={(e) => setTrimEnd(Number(e.currentTarget.value))} />
+            </label>
+          </div>
+        {/if}
+
+        {#if hasMedia}
           <div class="field">
             <span class="label" id="sticker-shape">Shape</span>
             <div class="segments" role="group" aria-labelledby="sticker-shape">
@@ -372,7 +492,11 @@
       <button type="button" class="btn ghost" disabled={busy} onclick={onClose}>Cancel</button>
       <button type="button" class="btn" disabled={!ready} onclick={() => save(false)}>Save</button>
       <button type="button" class="btn primary" disabled={!ready} onclick={() => save(true)}>
-        {busy ? 'Saving…' : 'Save and send'}
+        {#if busy}
+          {design.video ? `Encoding… ${encodeProgress}%` : 'Saving…'}
+        {:else}
+          Save and send
+        {/if}
       </button>
     </footer>
   </div>
@@ -414,6 +538,8 @@
   .field { display: flex; flex-direction: column; gap: 6px; }
   .label { font-size: 12px; font-weight: 600; color: var(--text-secondary); }
   .row { display: flex; align-items: center; gap: 8px; }
+  .trim-row { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text-secondary); }
+  .trim-row span { width: 64px; flex: none; }
   .segments { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
   .segments button { padding: 6px 4px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); font-size: 12.5px; color: var(--text-primary); background: var(--bg-elevated); transition: background-color 120ms ease, border-color 120ms ease; }
   .segments button:hover:not(:disabled) { background: var(--bg-hover); }

@@ -234,6 +234,11 @@ func (m *Manager) processHistorySync(ctx context.Context, cli *whatsmeow.Client,
 			log.Printf("wa: save favorite sticker from history failed: %v", err)
 		}
 	}
+	for _, sticker := range data.GetRecentStickers() {
+		if err := m.saveRecentSticker(ctx, sticker.GetFileSHA256(), sticker, sticker.GetLastStickerSentTS()); err != nil {
+			log.Printf("wa: save recent sticker from history failed: %v", err)
+		}
+	}
 	contacts := make([]store.Contact, 0, len(data.GetPushnames()))
 	batchNames := make(map[string]string, len(data.GetPushnames()))
 	for _, pn := range data.GetPushnames() {

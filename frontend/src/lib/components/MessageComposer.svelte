@@ -1,7 +1,7 @@
 <script lang="ts">
   import VoiceRecorder from './VoiceRecorder.svelte'
   import { tick, untrack } from 'svelte'
-  import { deleteOwnSticker, getGroupInfo, listFavoriteStickers, listOwnStickers, sendTyping } from '../api/wa'
+  import { deleteOwnSticker, getGroupInfo, listFavoriteStickers, listOwnStickers, listRecentStickers, sendTyping, syncFavoriteStickers, type OutgoingVideoMeta } from '../api/wa'
   import type { store, wa } from '../../../wailsjs/go/models'
   import { chatsStore } from '../stores/chats.svelte'
   import { connection } from '../stores/connection.svelte'
@@ -9,6 +9,7 @@
   import Avatar from './Avatar.svelte'
   import Icon from './Icon.svelte'
   import StickerMaker from './StickerMaker.svelte'
+  import VideoEditor from './VideoEditor.svelte'
   import EmojiPicker from './EmojiPicker.svelte'
   import AttachmentProgress from './AttachmentProgress.svelte'
   import LinkPreviewCard from './LinkPreviewCard.svelte'
@@ -25,7 +26,9 @@
   }
 
   let favorites = $state<Promise<string[]> | null>(null)
+  let recentStickers = $state<string[]>([])
   let ownStickers = $state<string[]>([])
+  let syncingStickers = $state(false)
   let stickerToDelete = $state<string | null>(null)
   let makerOpen = $state(false)
   let emojiOpen = $state(false)
@@ -38,14 +41,40 @@
     }
   }
 
+  async function loadRecentStickers(): Promise<void> {
+    try {
+      recentStickers = await listRecentStickers()
+    } catch {
+      recentStickers = []
+    }
+  }
+
   function toggleStickers(): void {
     emojiOpen = false
     stickerToDelete = null
     favorites = favorites ? null : listFavoriteStickers()
-    if (favorites) void loadOwnStickers()
+    if (favorites) {
+      void loadOwnStickers()
+      void loadRecentStickers()
+    }
   }
 
-  function sendSticker(id: string, source: 'favorite' | 'own'): void {
+  async function syncStickers(): Promise<void> {
+    if (syncingStickers) return
+    syncingStickers = true
+    failedPreviews = {}
+    try {
+      const ids = await syncFavoriteStickers()
+      favorites = Promise.resolve(ids)
+      await Promise.all([loadOwnStickers(), loadRecentStickers()])
+    } catch (err) {
+      chatsStore.sendError = String(err)
+    } finally {
+      syncingStickers = false
+    }
+  }
+
+  function sendSticker(id: string, source: 'favorite' | 'own' | 'recent'): void {
     favorites = null
     void chatsStore.sendSticker(id, source)
   }
@@ -314,9 +343,13 @@
       return
     }
 
-    if (chatsStore.sendPendingAttachment(encoded)) {
+    const videoMeta = pendingVideoMeta ? { ...pendingVideoMeta, gifPlayback: sendAsGif } : (sendAsGif ? { gifPlayback: true } : undefined)
+    if (chatsStore.sendPendingAttachment(encoded, videoMeta)) {
       stopTyping(chatId)
       text = ''
+      pendingVideoMeta = null
+      sendAsGif = false
+      videoEditorOpen = false
       pendingMentions.clear()
       mentionQuery = null
       mentionRange = null
@@ -397,6 +430,34 @@
   let picker: HTMLInputElement
   let pickerChat: string | null
   let previewFailed = $state(false)
+  let videoEditorOpen = $state(false)
+  let sendAsGif = $state(false)
+  let pendingVideoMeta = $state<OutgoingVideoMeta | null>(null)
+
+  function captureVideoPreviewMeta(el: HTMLVideoElement): void {
+    const width = el.videoWidth || 0
+    const height = el.videoHeight || 0
+    const duration = Number.isFinite(el.duration) && el.duration > 0 ? Math.max(1, Math.round(el.duration)) : 0
+    let thumbnail = ''
+    if (width > 0 && height > 0) {
+      try {
+        const scale = Math.min(1, 320 / Math.max(width, height))
+        const c = document.createElement('canvas')
+        c.width = Math.max(1, Math.round(width * scale))
+        c.height = Math.max(1, Math.round(height * scale))
+        const ctx = c.getContext('2d')
+        if (ctx) {
+          ctx.drawImage(el, 0, 0, c.width, c.height)
+          const dataUrl = c.toDataURL('image/jpeg', 0.72)
+          const comma = dataUrl.indexOf(',')
+          if (comma > 0) thumbnail = dataUrl.slice(comma + 1)
+        }
+      } catch {
+        // Ignore canvas capture errors
+      }
+    }
+    pendingVideoMeta = { width, height, duration, thumbnail }
+  }
 
   function openPreview(node: HTMLDialogElement) {
     node.showModal()
@@ -406,6 +467,9 @@
   $effect(() => {
     const file = chatsStore.pendingAttachment
     previewFailed = false
+    pendingVideoMeta = null
+    sendAsGif = false
+    videoEditorOpen = false
     if (!file) { previewUrl = null; return }
     const url = URL.createObjectURL(file)
     previewUrl = url
@@ -517,20 +581,42 @@
 
   {#if chatsStore.pendingAttachment}
     {@const file = chatsStore.pendingAttachment}
+    {@const isVideoAttachment = file.type.startsWith('video/') || /\.(mp4|webm|mov|m4v|mkv)$/i.test(file.name)}
     <dialog class="attachment-preview" use:openPreview aria-label="Attachment preview"
-      oncancel={(e) => { e.preventDefault(); chatsStore.clearPendingAttachment() }}>
+      oncancel={(e) => { e.preventDefault(); if (!videoEditorOpen) chatsStore.clearPendingAttachment() }}>
       <h2>Review attachment</h2>
       {#if previewUrl && !previewFailed}
         {#if file.type.startsWith('image/')}
           <img src={previewUrl} alt={file.name} onerror={() => previewFailed = true} />
-        {:else if file.type.startsWith('video/')}
+        {:else if isVideoAttachment}
           <!-- svelte-ignore a11y_media_has_caption -->
-          <video src={previewUrl} controls preload="metadata" onerror={() => previewFailed = true}></video>
+          <video
+            src={previewUrl}
+            controls
+            preload="auto"
+            onloadeddata={(e) => captureVideoPreviewMeta(e.currentTarget)}
+            onerror={() => previewFailed = true}
+          ></video>
         {/if}
       {/if}
       {#if previewFailed}<p>Preview unavailable for this format.</p>{/if}
-      <strong>{file.name}</strong>
-      <small>{formatFileSize(file.size)}</small>
+      <div class="attachment-meta-row">
+        <div>
+          <strong>{file.name}</strong>
+          <small>
+            {formatFileSize(file.size)}{#if pendingVideoMeta?.width && pendingVideoMeta?.height} · {pendingVideoMeta.width}×{pendingVideoMeta.height}{/if}
+          </small>
+        </div>
+        {#if isVideoAttachment && !previewFailed}
+          <div class="video-actions">
+            <label class="gif-toggle">
+              <input type="checkbox" bind:checked={sendAsGif} />
+              GIF
+            </label>
+            <button type="button" class="edit-video-btn" onclick={() => (videoEditorOpen = true)}>Edit video</button>
+          </div>
+        {/if}
+      </div>
       <textarea aria-label="Attachment caption" placeholder="Add a caption" bind:value={text}></textarea>
       {#if chatsStore.preview}<AttachmentProgress transfer={chatsStore.preview} />{/if}
       <footer>
@@ -540,6 +626,16 @@
         {/if}
         <button disabled={!canSend || voiceOpen || chatsStore.preview?.phase === 'failed'} onclick={submit}>Send</button>
       </footer>
+      {#if videoEditorOpen && isVideoAttachment}
+        <VideoEditor
+          {file}
+          onApply={(edited) => {
+            videoEditorOpen = false
+            chatsStore.setPendingFile(edited)
+          }}
+          onClose={() => (videoEditorOpen = false)}
+        />
+      {/if}
     </dialog>
   {/if}
 
@@ -563,6 +659,9 @@
     <section class="favorites" aria-label="Stickers">
       <header>
       <strong>Stickers</strong>
+      <button type="button" class="text-btn" disabled={syncingStickers} onclick={syncStickers}>
+        {syncingStickers ? 'Syncing…' : 'Sync'}
+      </button>
       <button type="button" class="text-btn" onclick={() => (makerOpen = true)}>Create sticker</button>
       <button type="button" class="reply-close" aria-label="Close stickers" onclick={() => favorites = null}>×</button>
       </header>
@@ -587,13 +686,13 @@
             {/if}
           {/each}
         </div>
-        <h4>Favorites</h4>
       {/if}
+      <h4>Favorites</h4>
       <div class="sticker-grid">
         {#await favorites}
           <span>Loading favorites…</span>
         {:then ids}
-          {#each ids as id}
+          {#each ids as id (id)}
             {#if failedPreviews[id]}
               <button type="button" class="sticker-retry" title="Couldn't load this sticker. Click to try again" onclick={() => {
                 previewAttempts[id] = (previewAttempts[id] ?? 0) + 1
@@ -606,12 +705,31 @@
               </button>
             {/if}
           {:else}
-            <span>No favorite stickers synced.</span>
+            <span>No favorite stickers synced. Try clicking Sync.</span>
           {/each}
         {:catch}
           <button type="button" onclick={() => favorites = listFavoriteStickers()}>Couldn’t load favorites. Retry</button>
         {/await}
       </div>
+      {#if recentStickers.length}
+        <h4>Recent</h4>
+        <div class="sticker-grid">
+          {#each recentStickers as id (id)}
+            {@const key = 'recent:' + id}
+            {#if failedPreviews[key]}
+              <button type="button" class="sticker-retry" title="Couldn't load this sticker. Click to try again" onclick={() => {
+                previewAttempts[key] = (previewAttempts[key] ?? 0) + 1
+                failedPreviews[key] = false
+              }}>Couldn't load. Retry</button>
+            {:else}
+              <button type="button" aria-label="Send recent sticker" onclick={() => sendSticker(id, 'recent')}>
+                <img loading="lazy" src={'/media/recent-sticker?id=' + encodeURIComponent(id) + '&attempt=' + (previewAttempts[key] ?? 0)}
+                  alt="Sticker" onerror={() => failedPreviews[key] = true} />
+              </button>
+            {/if}
+          {/each}
+        </div>
+      {/if}
       </div>
     </section>
   {/if}
@@ -824,8 +942,17 @@
   .attachment-preview strong { overflow-wrap: anywhere; }
   .attachment-preview small { color: var(--text-secondary); }
   .attachment-preview img, .attachment-preview video {
-    width: 100%; max-height: min(45vh, calc(100vh - 350px)); object-fit: contain; background: #111;
+    display: block; width: auto; max-width: 100%; max-height: min(45vh, calc(100vh - 350px)); margin: 0 auto; object-fit: contain; background: #111; border-radius: var(--radius-sm);
   }
+  .attachment-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .attachment-meta-row > div:first-child { display: flex; flex-direction: column; min-width: 0; }
+  .video-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+  .gif-toggle { display: flex; align-items: center; gap: 4px; font-size: 12.5px; color: var(--text-secondary); cursor: pointer; }
+  .attachment-preview .edit-video-btn {
+    padding: 5px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    background: var(--bg-panel); color: var(--text-primary); font-size: 12.5px; font-weight: 600;
+  }
+  .attachment-preview .edit-video-btn:hover { background: var(--bg-hover); }
   .attachment-preview textarea { resize: vertical; padding: 8px; color: inherit; background: var(--bg-hover); }
   .attachment-preview footer { display: flex; gap: 8px; justify-content: flex-end; }
   .attachment-preview button { padding: 7px 16px; border-radius: var(--radius-sm); }

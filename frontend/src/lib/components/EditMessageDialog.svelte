@@ -10,7 +10,8 @@
   let text = $state(untrack(() => message.body))
   let saving = $state(false)
   let error = $state('')
-  let disabled = $derived(saving || !text.trim() || text.trim() === message.body)
+  let isMediaCaption = $derived(message.type !== 'text')
+  let disabled = $derived(saving || (!isMediaCaption && !text.trim()) || text.trim() === message.body)
 
   onMount(() => {
     const node = dialog
@@ -39,8 +40,14 @@
 <dialog bind:this={dialog} aria-labelledby="edit-title"
   oncancel={(e) => { e.preventDefault(); if (!saving) onClose() }}
   onkeydown={(e) => e.stopPropagation()}>
-  <h2 id="edit-title">Edit message</h2>
-  <textarea bind:this={input} bind:value={text} rows="5" aria-label="Message text" readonly={saving}
+  <h2 id="edit-title">{isMediaCaption ? 'Edit caption' : 'Edit message'}</h2>
+  <textarea
+    bind:this={input}
+    bind:value={text}
+    rows="5"
+    aria-label={isMediaCaption ? 'Caption' : 'Message text'}
+    placeholder={isMediaCaption ? 'Add or edit caption (leave empty to remove)' : ''}
+    readonly={saving}
     onkeydown={(e) => {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         e.preventDefault()

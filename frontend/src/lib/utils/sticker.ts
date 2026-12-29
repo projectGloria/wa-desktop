@@ -1,6 +1,10 @@
-/** Stickers are 512×512 WebP images. WhatsApp keeps static ones under 100 KB. */
+import { muxAnimatedWebP, type AnimatedWebPFrame } from './webpMux'
+
+/** Stickers are 512×512 WebP images. WhatsApp keeps static ones under 100 KB and animated ones under 500 KB. */
 export const STICKER_SIZE = 512
+export const MAX_VIDEO_STICKER_SECONDS = 6
 const TARGET_BYTES = 100 * 1024
+const ANIMATED_TARGET_BYTES = 490 * 1024
 const MAX_SOURCE = 2048
 const OUTLINE = 10
 const OUTLINE_MARGIN = 14
@@ -23,8 +27,19 @@ export interface StickerText {
   y: number
 }
 
+export interface StickerVideo {
+  element: HTMLVideoElement
+  url: string
+  width: number
+  height: number
+  duration: number
+  start: number
+  end: number
+}
+
 export interface StickerDesign {
   image: ImageBitmap | null
+  video: StickerVideo | null
   content: ImageContent | null
   shape: StickerShape
   /** Outline of a cut-out, in image pixels from the image's centre. */
@@ -36,6 +51,55 @@ export interface StickerDesign {
   turns: number
   outline: boolean
   text: StickerText
+}
+
+export function sourceDimensions(d: StickerDesign): { width: number; height: number } | null {
+  if (d.image) return { width: d.image.width, height: d.image.height }
+  if (d.video) return { width: d.video.width, height: d.video.height }
+  return null
+}
+
+export async function loadStickerVideo(file: Blob): Promise<StickerVideo> {
+  const url = URL.createObjectURL(file)
+  const element = document.createElement('video')
+  element.muted = true
+  element.playsInline = true
+  element.preload = 'auto'
+  element.src = url
+
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      element.removeEventListener('loadeddata', onReady)
+      element.removeEventListener('error', onError)
+    }
+    const onReady = () => {
+      cleanup()
+      resolve()
+    }
+    const onError = () => {
+      cleanup()
+      URL.revokeObjectURL(url)
+      reject(new Error('Could not open video'))
+    }
+    element.addEventListener('loadeddata', onReady)
+    element.addEventListener('error', onError)
+    element.load()
+  })
+
+  if (!element.videoWidth || !element.videoHeight || !Number.isFinite(element.duration) || element.duration <= 0) {
+    URL.revokeObjectURL(url)
+    throw new Error('Could not read video dimensions')
+  }
+  const duration = element.duration
+  return {
+    element,
+    url,
+    width: element.videoWidth,
+    height: element.videoHeight,
+    duration,
+    start: 0,
+    end: Math.min(duration, MAX_VIDEO_STICKER_SECONDS),
+  }
 }
 
 export async function loadStickerImage(file: Blob): Promise<ImageBitmap> {
@@ -106,10 +170,11 @@ export function toImagePoint(d: StickerDesign, p: Point): Point {
   return rotate({ x: (p.x - d.x) / d.scale, y: (p.y - d.y) / d.scale }, -d.turns)
 }
 
-/** Position and size that fit the image, or the part cut out of it, to the sticker. */
+/** Position and size that fit the image or video, or the part cut out of it, to the sticker. */
 export function fitImage(d: StickerDesign): Pick<StickerDesign, 'x' | 'y' | 'scale'> {
   const middle = STICKER_SIZE / 2
-  if (!d.image) return { x: middle, y: middle, scale: 1 }
+  const dims = sourceDimensions(d)
+  if (!dims) return { x: middle, y: middle, scale: 1 }
   const room = STICKER_SIZE - marginOf(d) * 2
   const corners =
     d.shape === 'cut' && d.cut.length > 2
@@ -117,8 +182,8 @@ export function fitImage(d: StickerDesign): Pick<StickerDesign, 'x' | 'y' | 'sca
       : d.shape === 'fill' && d.content
         ? d.content.corners
         : [
-          { x: -d.image.width / 2, y: -d.image.height / 2 },
-          { x: d.image.width / 2, y: d.image.height / 2 },
+          { x: -dims.width / 2, y: -dims.height / 2 },
+          { x: dims.width / 2, y: dims.height / 2 },
         ]
   const turned = corners.map((p) => rotate(p, d.turns))
   const xs = turned.map((p) => p.x)
@@ -126,8 +191,8 @@ export function fitImage(d: StickerDesign): Pick<StickerDesign, 'x' | 'y' | 'sca
   const [left, right, top, bottom] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)]
   const width = Math.max(1, right - left)
   const height = Math.max(1, bottom - top)
-  // Filling the square crops a photo, but must not cut pieces off a figure or logo.
-  const fills = d.shape === 'rounded' || d.shape === 'circle' || (d.shape === 'fill' && d.content?.solid)
+  // Filling the square crops a photo or video, but must not cut pieces off a figure or logo.
+  const fills = d.shape === 'rounded' || d.shape === 'circle' || (d.shape === 'fill' && (d.content?.solid ?? true))
   const scale = fills ? room / Math.min(width, height) : room / Math.max(width, height)
   return { x: middle - ((left + right) / 2) * scale, y: middle - ((top + bottom) / 2) * scale, scale }
 }
@@ -141,7 +206,9 @@ function newLayer(): [HTMLCanvasElement, CanvasRenderingContext2D] {
 }
 
 function drawImageLayer(ctx: CanvasRenderingContext2D, d: StickerDesign): void {
-  if (!d.image) return
+  const source: CanvasImageSource | null = d.image ?? d.video?.element ?? null
+  const dims = sourceDimensions(d)
+  if (!source || !dims) return
   const margin = marginOf(d)
   const room = STICKER_SIZE - margin * 2
   ctx.save()
@@ -161,7 +228,7 @@ function drawImageLayer(ctx: CanvasRenderingContext2D, d: StickerDesign): void {
     ctx.clip()
   }
   ctx.imageSmoothingQuality = 'high'
-  ctx.drawImage(d.image, -d.image.width / 2, -d.image.height / 2)
+  ctx.drawImage(source, -dims.width / 2, -dims.height / 2, dims.width, dims.height)
   ctx.restore()
 }
 
@@ -187,7 +254,7 @@ export function hitsText(d: StickerDesign, p: Point): boolean {
 
 export function drawSticker(ctx: CanvasRenderingContext2D, d: StickerDesign): void {
   ctx.clearRect(0, 0, STICKER_SIZE, STICKER_SIZE)
-  if (d.image) {
+  if (d.image || d.video) {
     const [layer, layerCtx] = newLayer()
     drawImageLayer(layerCtx, d)
     if (d.outline) {
@@ -252,6 +319,77 @@ export async function encodeSticker(d: StickerDesign): Promise<Blob> {
     }
   }
   return best
+}
+
+function seekVideo(video: HTMLVideoElement, time: number): Promise<void> {
+  return new Promise((resolve) => {
+    const target = Math.max(0, Math.min(video.duration, time))
+    if (Math.abs(video.currentTime - target) < 0.005) {
+      resolve()
+      return
+    }
+    const onSeeked = () => {
+      video.removeEventListener('seeked', onSeeked)
+      resolve()
+    }
+    video.addEventListener('seeked', onSeeked)
+    video.currentTime = target
+  })
+}
+
+/**
+ * Encodes the video trim range of a StickerDesign into an animated WebP under WhatsApp's 500 KB limit.
+ */
+export async function encodeAnimatedSticker(
+  d: StickerDesign,
+  onProgress?: (percent: number) => void,
+): Promise<Blob> {
+  const vid = d.video
+  if (!vid) return encodeSticker(d)
+  vid.element.pause()
+
+  const start = Math.max(0, Math.min(vid.duration, vid.start))
+  const end = Math.max(start + 0.2, Math.min(vid.duration, Math.min(start + MAX_VIDEO_STICKER_SECONDS, vid.end)))
+  const span = Math.max(0.2, end - start)
+
+  const [canvas, ctx] = newLayer()
+  const presets: { fps: number; quality: number }[] = [
+    { fps: 12, quality: 0.72 },
+    { fps: 10, quality: 0.55 },
+    { fps: 8, quality: 0.4 },
+    { fps: 6, quality: 0.28 },
+  ]
+
+  let bestBytes: Uint8Array | null = null
+  for (let p = 0; p < presets.length; p++) {
+    const { fps, quality } = presets[p]
+    const frameCount = Math.max(2, Math.min(72, Math.round(span * fps)))
+    const frameDurationMs = Math.max(40, Math.round((span * 1000) / frameCount))
+    const frames: AnimatedWebPFrame[] = []
+
+    for (let i = 0; i < frameCount; i++) {
+      const t = start + (i / frameCount) * span
+      await seekVideo(vid.element, t)
+      drawSticker(ctx, d)
+      const blob = await toWebP(canvas, quality)
+      frames.push({ webp: new Uint8Array(await blob.arrayBuffer()), durationMs: frameDurationMs })
+      if (p === 0) {
+        onProgress?.(Math.min(95, Math.round(((i + 1) / frameCount) * 90)))
+      }
+    }
+
+    const muxed = muxAnimatedWebP(STICKER_SIZE, STICKER_SIZE, frames, 0)
+    bestBytes = muxed
+    if (muxed.byteLength <= ANIMATED_TARGET_BYTES) {
+      onProgress?.(100)
+      return new Blob([muxed.buffer as ArrayBuffer], { type: 'image/webp' })
+    }
+    onProgress?.(Math.min(98, 90 + p * 3))
+  }
+
+  if (!bestBytes) throw new Error('Could not encode animated sticker')
+  onProgress?.(100)
+  return new Blob([bestBytes.buffer as ArrayBuffer], { type: 'image/webp' })
 }
 
 export async function toBase64(blob: Blob): Promise<string> {

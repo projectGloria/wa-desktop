@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
@@ -28,6 +29,10 @@ func (a *App) mediaHandler() http.Handler {
 			a.handleAttachment(w, r)
 			return
 		}
+		if r.URL.Path == "/media/video-edit" {
+			a.handleVideoEdit(w, r)
+			return
+		}
 		if r.URL.Path == "/media/favorite" {
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -39,6 +44,24 @@ func (a *App) mediaHandler() http.Handler {
 				return
 			}
 			data, err := mgr.FavoriteStickerData(r.Context(), r.URL.Query().Get("id"))
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			serveSticker(w, data)
+			return
+		}
+		if r.URL.Path == "/media/recent-sticker" {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			mgr, err := a.manager()
+			if err != nil {
+				http.Error(w, "offline", 503)
+				return
+			}
+			data, err := mgr.RecentStickerData(r.Context(), r.URL.Query().Get("id"))
 			if err != nil {
 				http.NotFound(w, r)
 				return
@@ -205,12 +228,64 @@ func (a *App) ListFavoriteStickers() ([]string, error) {
 	}
 	return mgr.ListFavoriteStickers(a.ctx)
 }
+
+func (a *App) SyncFavoriteStickers() ([]string, error) {
+	mgr, err := a.manager()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.SyncFavoriteStickers(a.ctx)
+}
+
 func (a *App) SendFavoriteSticker(chat, id, reply string) error {
 	mgr, err := a.manager()
 	if err != nil {
 		return err
 	}
 	return mgr.SendFavoriteSticker(a.ctx, chat, id, reply)
+}
+
+func (a *App) ListRecentStickers() ([]string, error) {
+	mgr, err := a.manager()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.ListRecentStickers(a.ctx)
+}
+
+func (a *App) SendRecentSticker(chat, id, reply string) error {
+	mgr, err := a.manager()
+	if err != nil {
+		return err
+	}
+	return mgr.SendRecentSticker(a.ctx, chat, id, reply)
+}
+
+// SaveMessageSticker downloads a sticker message from chat and saves it into the user's own sticker collection.
+func (a *App) SaveMessageSticker(chatID, messageID string) (string, error) {
+	mm, err := a.mediaManager()
+	if err != nil {
+		return "", err
+	}
+	st, err := a.store()
+	if err != nil {
+		return "", err
+	}
+	path, err := mm.EnsureDownloaded(a.getCtx(), chatID, messageID)
+	if err != nil {
+		return "", fmt.Errorf("download sticker: %w", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read sticker: %w", err)
+	}
+	if len(data) > maxOwnStickerBytes {
+		return "", errors.New("the sticker is too large")
+	}
+	if http.DetectContentType(data) != "image/webp" {
+		return "", errors.New("the sticker is not a WebP image")
+	}
+	return st.SaveOwnSticker(a.getCtx(), data)
 }
 
 func serveSticker(w http.ResponseWriter, data []byte) {

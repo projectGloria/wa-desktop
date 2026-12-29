@@ -18,14 +18,21 @@ import (
 	"wa-desktop/internal/store"
 )
 
+func isEditableType(msgType string) bool {
+	return msgType == "text" || msgType == "video" || msgType == "image" || msgType == "document"
+}
+
 func validateEdit(msg *store.Message, text string, now time.Time) error {
-	if msg == nil || !msg.FromMe || msg.Deleted || msg.Type != "text" || msg.Status == "pending" || msg.Status == "failed" {
-		return errors.New("only your own sent text messages can be edited")
+	if msg == nil || !msg.FromMe || msg.Deleted || !isEditableType(msg.Type) || msg.Status == "pending" || msg.Status == "failed" {
+		return errors.New("only your own sent text or media messages can be edited")
 	}
 	if now.Sub(time.Unix(msg.Timestamp, 0)) >= whatsmeow.EditWindow {
 		return errors.New("the time limit for editing this message has passed")
 	}
-	if text == "" || text == msg.Body {
+	if msg.Type == "text" && text == "" {
+		return errors.New("enter new message text")
+	}
+	if text == msg.Body {
 		return errors.New("enter new message text")
 	}
 	return nil
@@ -59,12 +66,53 @@ func (m *Manager) EditMessage(ctx context.Context, chatID, messageID, text, owne
 		return err
 	}
 	info := m.applyMentions(ctx, cli, jid, text, nil)
-	content := m.buildOutgoingTextMessage(ctx, text, info, false)
+	var content *waE2E.Message
+	var preview string
+	if msg.Type == "text" {
+		content = m.buildOutgoingTextMessage(ctx, text, info, false)
+		preview = truncatePreview(text)
+	} else {
+		mw, err := m.cache.GetMedia(ctx, chatID, messageID)
+		if err != nil || mw == nil {
+			return errors.New("original media metadata not found")
+		}
+		rec := mw.Record
+		up := whatsmeow.UploadResponse{
+			URL:           rec.MediaURL,
+			DirectPath:    rec.DirectPath,
+			MediaKey:      rec.MediaKey,
+			FileEncSHA256: rec.FileEncSHA256,
+			FileSHA256:    rec.FileSHA256,
+			FileLength:    uint64(max(0, rec.Size)),
+		}
+		content, preview = buildOutgoingMediaMessage(msg.Type, rec.Mime, rec.FileName, text, up, info)
+		if msg.Type == "video" && content.VideoMessage != nil {
+			if rec.Width > 0 {
+				content.VideoMessage.Width = proto.Uint32(uint32(rec.Width))
+			}
+			if rec.Height > 0 {
+				content.VideoMessage.Height = proto.Uint32(uint32(rec.Height))
+			}
+			if rec.Duration > 0 {
+				content.VideoMessage.Seconds = proto.Uint32(uint32(rec.Duration))
+			}
+			if rec.IsAnimated {
+				content.VideoMessage.GifPlayback = proto.Bool(true)
+			}
+		} else if msg.Type == "image" && content.ImageMessage != nil {
+			if rec.Width > 0 {
+				content.ImageMessage.Width = proto.Uint32(uint32(rec.Width))
+			}
+			if rec.Height > 0 {
+				content.ImageMessage.Height = proto.Uint32(uint32(rec.Height))
+			}
+		}
+	}
 	if _, err := cli.SendMessage(ctx, jid, cli.BuildEdit(jid, messageID, content)); err != nil {
 		return fmt.Errorf("edit message: %w", err)
 	}
 	msg.Body, msg.Edited = text, true
-	if err := m.cache.UpsertMessage(ctx, *msg, nil, jid.Server == types.GroupServer, truncatePreview(text)); err != nil {
+	if err := m.cache.UpsertMessage(ctx, *msg, nil, jid.Server == types.GroupServer, preview); err != nil {
 		return fmt.Errorf("edit sent, but local history could not be updated: %w", err)
 	}
 	if m.cb.OnMessage != nil {

@@ -30,6 +30,7 @@ import {
   openMediaFile,
   sendOwnSticker,
   sendFavoriteSticker,
+  sendRecentSticker,
   pickCustomAvatar as apiPickCustomAvatar,
   sendMessage,
   sendReaction as apiSendReaction,
@@ -40,6 +41,7 @@ import {
   setChatPin,
   setCustomName as apiSetCustomName,
   type MediaEventPayload,
+  type OutgoingVideoMeta,
   type ReactionEventPayload,
   type TypingEventPayload,
 } from '../api/wa'
@@ -56,6 +58,7 @@ export interface AttachmentTransfer {
   confirmed: boolean
   caption: string
   reply: string
+  videoMeta?: OutgoingVideoMeta
   error: string
   controller: AbortController
 }
@@ -311,7 +314,7 @@ class ChatsStore {
     if (t.phase !== 'ready' || !t.confirmed) return
     t.phase = 'sending'
     try {
-      const message = await confirmAttachment(t.id, t.caption, t.reply)
+      const message = await confirmAttachment(t.id, t.caption, t.reply, t.videoMeta)
       if (t.controller.signal.aborted) return
       if (this.activeChatId === t.chat && !this.messages.some(m => m.id === message.id)) {
         this.messages = [...this.messages, message]
@@ -635,11 +638,12 @@ class ChatsStore {
     return task
   }
 
-  sendPendingAttachment(caption: string): boolean {
+  sendPendingAttachment(caption: string, videoMeta?: OutgoingVideoMeta): boolean {
     const t = this.preview
     if (!t || t.chat !== this.activeChatId || t.phase === 'failed') return false
     t.caption = caption.trim()
     t.reply = this.replyTo?.id ?? ''
+    t.videoMeta = videoMeta
     t.confirmed = true
     this.replyTo = null
     this.previewId = null
@@ -647,7 +651,7 @@ class ChatsStore {
     return true
   }
 
-  async sendSticker(id: string, source: 'favorite' | 'own'): Promise<void> {
+  async sendSticker(id: string, source: 'favorite' | 'own' | 'recent'): Promise<void> {
     const session = this.session
     const chatId = this.activeChatId
     if (!chatId || this.uploadingMedia) return
@@ -655,7 +659,7 @@ class ChatsStore {
     this.uploadingMedia = true
     this.sendError = null
     try {
-      const send = source === 'own' ? sendOwnSticker : sendFavoriteSticker
+      const send = source === 'own' ? sendOwnSticker : source === 'recent' ? sendRecentSticker : sendFavoriteSticker
       await send(chatId, id, reply?.id ?? '')
       if (session !== this.session) return
       if (this.activeChatId === chatId && this.replyTo === reply) this.replyTo = null

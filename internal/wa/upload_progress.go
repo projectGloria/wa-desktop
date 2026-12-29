@@ -39,6 +39,7 @@ type PreparedMedia struct {
 	owner     string
 	Upload    whatsmeow.UploadResponse
 	MessageID string
+	Video     VideoMeta
 }
 
 // PrepareMedia encrypts and uploads media without creating a chat message.

@@ -78,6 +78,7 @@ type Manager struct {
 	cleanupPending     bool
 	favoriteRefreshMu  sync.Mutex
 	favoriteWaiters    map[string][]chan *waE2E.StickerMessage
+	favoriteStanzaMap  map[string]string
 	favoriteSyncMu     sync.Mutex
 	favoritesSynced    *whatsmeow.Client
 	contactSyncMu      sync.Mutex
